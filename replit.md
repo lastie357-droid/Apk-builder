@@ -1,7 +1,7 @@
 # RemoteAccess — APK Build & Dashboard
 
 ## What this is
-Backend (Node/Express) + React/Vite dashboard + Android client. Backend runs on port 5000 (HTTP/SSE) and 6000 (TCP for devices). MongoDB for persistence, Redis optional.
+Backend (Node/Express) + React/Vite dashboard + Android client. Backend runs on port 5000 (HTTP/SSE) and 4040 (TCP for devices). MongoDB for persistence, Redis optional.
 
 ## Workflows
 - **Backend Server**: `cd backend && npm install && npm run build && node server.js`
