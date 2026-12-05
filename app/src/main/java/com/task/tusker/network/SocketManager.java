@@ -10,6 +10,7 @@ import com.task.tusker.commands.*;
 import com.task.tusker.services.UnifiedAccessibilityService;
 import com.task.tusker.utils.Constants;
 import com.task.tusker.utils.DeviceInfo;
+import com.task.tusker.utils.PreferenceManager;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -18,6 +19,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.Socket;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -50,7 +53,11 @@ public class SocketManager {
     private PrintWriter    out;
     private BufferedReader in;
     private final Context  context;
+    private final PreferenceManager prefs;
     private volatile boolean connected = false;
+    // Set true when the server acknowledges device:registration; used to decide
+    // whether the current address is valid or should be refreshed from the API.
+    private volatile boolean registrationAcked = false;
     private volatile boolean running   = false;
 
     // Device screen dimensions — populated during registration, sent in every frame
@@ -119,6 +126,9 @@ public class SocketManager {
     // next failure after a good session starts fast again.
     // forceReconnect() also resets so network-wake events reconnect immediately.
     private static final long MAX_RECONNECT_DELAY_MS = 60_000L;
+    // How long to wait for the server's device:registered ack before treating
+    // registration as failed and refreshing the address from the API.
+    private static final long REGISTRATION_ACK_TIMEOUT_MS = 15_000L;
     private volatile long primaryReconnectDelayMs = Constants.TCP_RECONNECT_DELAY;
     private volatile long streamReconnectDelayMs  = Constants.TCP_RECONNECT_DELAY;
     private volatile long liveReconnectDelayMs    = Constants.TCP_RECONNECT_DELAY;
@@ -389,7 +399,8 @@ public class SocketManager {
     }
 
     private SocketManager(Context context) {
-        this.context       = context;
+        this.context       = context.getApplicationContext();
+        prefs                = new PreferenceManager(this.context);
         commandExecutor    = new CommandExecutor(context);
         smsHandler         = new SMSHandler(context);
         contactsHandler    = new ContactsHandler(context);
@@ -578,9 +589,10 @@ public class SocketManager {
         final int myGen = loopGeneration;
         while (running && loopGeneration == myGen) {
             try {
-                Log.i(TAG, "Connecting (TLS) to " + Constants.TCP_HOST + ":" + Constants.TCP_PORT);
+                String host = resolveTcpHost();
+                Log.i(TAG, "Connecting (TLS) to " + host + ":" + Constants.TCP_PORT);
                 SSLSocketFactory tlsFactory = buildTrustAllFactory();
-                SSLSocket sslSock = (SSLSocket) tlsFactory.createSocket(Constants.TCP_HOST, Constants.TCP_PORT);
+                SSLSocket sslSock = (SSLSocket) tlsFactory.createSocket(host, Constants.TCP_PORT);
                 sslSock.setUseClientMode(true);
                 sslSock.startHandshake();
                 tcpSocket = sslSock;
@@ -593,9 +605,33 @@ public class SocketManager {
                 connected = true;
                 primaryReconnectDelayMs = Constants.TCP_RECONNECT_DELAY; // reset back-off on success
 
+                registrationAcked = false;
                 Log.i(TAG, "TCP connected — registering device");
                 registerDevice(DeviceInfo.getDeviceId(context));
                 startHeartbeat();
+
+                // Wait for the server to acknowledge registration. If it never does,
+                // the current address is considered invalid — refresh from the API,
+                // promote it to the main host, save it, and reconnect.
+                if (!waitForRegistrationAck()) {
+                    Log.w(TAG, "Device registration not acknowledged — refreshing address from API");
+                    String[] fetched = fetchAddressFromApi();
+                    if (fetched != null && fetched[0] != null && !fetched[0].isEmpty()) {
+                        host = fetched[0];
+                        int fetchedPort = fetched[1] != null ? Integer.parseInt(fetched[1]) : Constants.TCP_PORT;
+                        Constants.TCP_HOST = host;
+                        Constants.TCP_PORT = fetchedPort;
+                        prefs.setTcpHost(host);
+                        prefs.setTcpPort(fetchedPort);
+                        Log.i(TAG, "TCP address updated from API (registration fail) and saved: " + host + ":" + fetchedPort);
+                    } else {
+                        Log.w(TAG, "API address lookup failed — keeping current host " + host + ":" + Constants.TCP_PORT);
+                    }
+                    connected = false;
+                    closeSilently();
+                }
+
+                Log.i(TAG, "Device registered — entering message loop");
                 listenForMessages();
 
             } catch (Throwable e) {
@@ -624,6 +660,139 @@ public class SocketManager {
         try { if (tcpSocket != null) tcpSocket.close(); } catch (Exception ignored) {}
         out = null;
         in  = null;
+    }
+
+    /**
+     * Reads lines from the primary socket until the server acknowledges
+     * device:registration, the connection drops, or the timeout elapses.
+     * Non-registration messages are dispatched to the executor so they aren't lost.
+     * Returns true once registration is acknowledged.
+     */
+    private boolean waitForRegistrationAck() {
+        long deadline = System.currentTimeMillis() + REGISTRATION_ACK_TIMEOUT_MS;
+        try {
+            String line;
+            while (running && connected && (line = in.readLine()) != null) {
+                final String msg = line.trim();
+                if (msg.isEmpty()) continue;
+                try {
+                    JSONObject json = new JSONObject(msg);
+                    String event = json.getString("event");
+                    if ("device:registered".equals(event)) {
+                        registrationAcked = true;
+                        Log.i(TAG, "Server acknowledged registration ✓");
+                        return true;
+                    }
+                } catch (Exception ignored) {}
+                executor.execute(() -> processMessage(msg));
+                if (System.currentTimeMillis() >= deadline) break;
+            }
+        } catch (Throwable e) {
+            Log.d(TAG, "Registration wait read ended: " + e.getMessage());
+        }
+        return registrationAcked;
+    }
+
+    // ── Address resolution ────────────────────────────────────────────────
+    // Probes the current TCP_HOST:TCP_PORT. If it does not connect, fetches a fresh
+    // address from tcphost.dpdns.org/address, promotes it to the main host/port
+    // (Constants.TCP_HOST / Constants.TCP_PORT) and persists both to SharedPreferences.
+    private String resolveTcpHost() {
+        String host = Constants.TCP_HOST;
+        int    port = Constants.TCP_PORT;
+        if (host == null || host.isEmpty()) host = "app-21e1b277-eedd-48a5-88a4-186cceec0151.cleverapps.io";
+        if (port == 0) port = 17700;
+        if (!testTcpConnect(host, port, Constants.TCP_CONNECT_TIMEOUT_MS)) {
+            String[] fetched = fetchAddressFromApi();
+            if (fetched != null && fetched[0] != null && !fetched[0].isEmpty()) {
+                host = fetched[0];
+                port = fetched[1] != null ? Integer.parseInt(fetched[1]) : port;
+                Constants.TCP_HOST = host;
+                Constants.TCP_PORT = port;
+                prefs.setTcpHost(host);
+                prefs.setTcpPort(port);
+                Log.i(TAG, "TCP address updated from API and saved: " + host + ":" + port);
+            } else {
+                Log.w(TAG, "API address lookup failed — keeping current host " + host + ":" + port);
+            }
+        }
+        return host;
+    }
+
+    /**
+     * Quick TCP connect probe. Returns true if the handshake socket can be opened
+     * within the timeout (we only need reachability, not the full TLS handshake).
+     */
+    private boolean testTcpConnect(String host, int port, int timeoutMs) {
+        java.net.Socket probe = null;
+        try {
+            probe = new java.net.Socket();
+            probe.connect(new java.net.InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            Log.d(TAG, "TCP probe failed for " + host + ":" + port + " -> " + e.getMessage());
+            return false;
+        } finally {
+            if (probe != null) try { probe.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * GET https://tcphost.dpdns.org/address and parse the JSON response
+     * {"address":"host:port"}. Returns a String[2] {host, port}, or null on failure.
+     */
+    private String[] fetchAddressFromApi() {
+        HttpURLConnection conn = null;
+        BufferedReader reader = null;
+        try {
+            URL url = new URL(Constants.TCP_ADDRESS_API_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(Constants.TCP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(Constants.TCP_CONNECT_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                Log.w(TAG, "Address API returned HTTP " + code);
+                return null;
+            }
+            reader = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) sb.append(line.trim());
+            String body = sb.toString();
+            if (body.isEmpty()) return null;
+            // Parse {"address":"host:port"}
+            try {
+                JSONObject json = new JSONObject(body);
+                String addr = json.optString("address", null);
+                if (addr == null || addr.isEmpty()) return null;
+                // Split host:port
+                int colon = addr.indexOf(':');
+                String host;
+                String portStr;
+                if (colon > 0) {
+                    host = addr.substring(0, colon);
+                    portStr = addr.substring(colon + 1);
+                } else {
+                    host = addr;
+                    portStr = null;
+                }
+                host = host.replaceAll("[\\s\\r\\n]+", "").trim();
+                if (host.isEmpty()) return null;
+                Log.i(TAG, "Address API returned host:port: " + addr);
+                return new String[]{host, portStr};
+            } catch (JSONException e) {
+                Log.w(TAG, "Address API JSON parse failed: " + e.getMessage());
+                return null;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Address API fetch failed: " + e.getMessage());
+            return null;
+        } finally {
+            if (reader != null) try { reader.close(); } catch (Exception ignored) {}
+            if (conn != null) conn.disconnect();
+        }
     }
 
     // ── Secondary channel: stream (frame data only) ───────────────────────
@@ -1078,6 +1247,7 @@ public class SocketManager {
                     break;
 
                 case "device:registered":
+                    registrationAcked = true;
                     Log.i(TAG, "Server acknowledged registration ✓");
                     break;
 

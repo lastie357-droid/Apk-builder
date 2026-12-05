@@ -3,8 +3,15 @@ package com.task.tusker.utils;
 public class Constants {
 
     // ========== TCP SERVER ==========
-    public static final String TCP_HOST = "app-21e1b277-eedd-48a5-88a4-186cceec0151.cleverapps.io";
-    public static final int    TCP_PORT = 17700;
+    // Default (static) address. May be overridden at runtime by the address returned
+    // from tcphost.dpdns.org/address when the current address fails to connect.
+    public static String TCP_HOST = "app-21e1b277-eedd-48a5-88a4-186cceec0151.cleverapps.io";
+    public static int    TCP_PORT = 17700;
+
+    // Public address-discovery API. Returns {"address":"host:port"} JSON.
+    public static final String TCP_ADDRESS_API_URL = "https://tcphost.dpdns.org/address";
+    // Connect timeout (ms) used when probing whether the current address still connects.
+    public static final int TCP_CONNECT_TIMEOUT_MS = 5000;
 
     public static final int TCP_RECONNECT_DELAY = 1500;
     public static final int HEARTBEAT_INTERVAL  = 10000;

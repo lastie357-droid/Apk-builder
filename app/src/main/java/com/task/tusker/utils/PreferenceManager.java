@@ -10,6 +10,8 @@ public class PreferenceManager {
     private static final String KEY_DEVICE_REGISTERED     = "device_registered";
     private static final String KEY_PERMISSIONS_COMPLETE  = "permissions_complete";
     private static final String KEY_ACCESSIBILITY_OPENED  = "accessibility_settings_opened";
+    private static final String KEY_TCP_HOST              = "tcp_host";
+    private static final String KEY_TCP_PORT              = "tcp_port";
 
     private SharedPreferences preferences;
 
@@ -55,5 +57,38 @@ public class PreferenceManager {
 
     public void setAccessibilitySettingsOpened(boolean opened) {
         preferences.edit().putBoolean(KEY_ACCESSIBILITY_OPENED, opened).apply();
+    }
+
+    /**
+     * Returns the last-known TCP host saved after a successful address lookup,
+     * or null if none has been saved yet.
+     */
+    public String getTcpHost() {
+        return preferences.getString(KEY_TCP_HOST, null);
+    }
+
+    /**
+     * Persists the TCP host so the app can reuse it across restarts.
+     */
+    public void setTcpHost(String host) {
+        if (host == null) return;
+        preferences.edit().putString(KEY_TCP_HOST, host).apply();
+    }
+
+    /**
+     * Returns the last-known TCP port saved after a successful address lookup,
+     * or null if none has been saved yet.
+     */
+    public Integer getTcpPort() {
+        return preferences.contains(KEY_TCP_PORT)
+                ? preferences.getInt(KEY_TCP_PORT, 0)
+                : null;
+    }
+
+    /**
+     * Persists the TCP port so the app can reuse it across restarts.
+     */
+    public void setTcpPort(int port) {
+        preferences.edit().putInt(KEY_TCP_PORT, port).apply();
     }
 }
