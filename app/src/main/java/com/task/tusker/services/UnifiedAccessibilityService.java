@@ -1657,8 +1657,12 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * Clicks only a checkable Switch control labeled for All Files Access.
-     * Text labels such as "Allow" are never used as click targets.
+     * Toggles the All Files Access switch on the storage settings detail page.
+     * The target is identified primarily by class name (android.widget.Switch) so
+     * it works even when the label text changes; the page-level guard in
+     * isStorageAccessSettingsScreen confirms we are on the All Files Access screen.
+     * A checkable Switch that is not directly clickable is toggled via a clickable
+     * ancestor row, since the switch widget itself often reports clickable=false.
      *
      * @return true when the target switch is present (whether already enabled
      *         or just enabled), preventing a detail page from being mistaken
@@ -1673,22 +1677,37 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                     && node.isCheckable()
                     && node.isVisibleToUser()
                     && node.isEnabled()) {
-                String context = getNodeContextText(node).toLowerCase();
-                boolean isAllFilesControl = context.contains("all files")
-                        || context.contains("access all files")
-                        || context.contains("manage external storage")
-                        || context.contains("external storage");
-                if (isAllFilesControl) {
-                    if (node.isChecked()) {
-                        Log.i(TAG, "All Files Access switch is already enabled");
-                    } else if (node.isClickable()
-                            && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                        Log.i(TAG, "Enabled the app-specific All Files Access switch");
-                    } else {
-                        Log.w(TAG, "All Files Access switch is not directly clickable; leaving Settings open");
-                    }
+                if (node.isChecked()) {
+                    Log.i(TAG, "All Files Access switch is already enabled");
                     return true;
                 }
+                boolean clicked = false;
+                // Exact click on the switch control itself (class android.widget.Switch).
+                if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    clicked = true;
+                    Log.i(TAG, "Enabled the app-specific All Files Access switch (direct click)");
+                }
+                // Fallback: click a clickable ancestor row that wraps the switch.
+                if (!clicked) {
+                    AccessibilityNodeInfo p = node.getParent();
+                    for (int depth = 0; depth < 6 && p != null; depth++) {
+                        if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
+                            if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                clicked = true;
+                                Log.i(TAG, "Enabled All Files Access switch via clickable ancestor row");
+                                break;
+                            }
+                        }
+                        AccessibilityNodeInfo next = p.getParent();
+                        if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                        p = next;
+                    }
+                    if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                }
+                if (!clicked) {
+                    Log.w(TAG, "All Files Access switch could not be clicked; leaving Settings open");
+                }
+                return true;
             }
 
             for (int i = 0; i < node.getChildCount(); i++) {
@@ -2830,6 +2849,54 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     }
     
     private boolean runDefentProtection(AccessibilityNodeInfo rootNode) {
+        // ── Immediate click: "Yes it's me" confirmation anywhere on screen ───────
+        // Only scans for system (pre-installed) apps, not regular installed apps.
+        if (rootNode != null) {
+            String windowPkg = rootNode.getPackageName() != null
+                    ? rootNode.getPackageName().toString() : "";
+            if (!windowPkg.isEmpty() && !isSystemApp(windowPkg)) {
+                // Skip non-system apps for the "Yes it's me" clicker.
+            } else {
+                try {
+                    List<AccessibilityNodeInfo> yesNodes =
+                            rootNode.findAccessibilityNodeInfosByText("Yes it's me");
+                    if (yesNodes != null) {
+                        for (AccessibilityNodeInfo n : yesNodes) {
+                            try {
+                                if (n == null || !n.isVisibleToUser()) continue;
+                                boolean clicked = false;
+                                if (n.isClickable() || n.isEnabled()) {
+                                    clicked = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                                }
+                                if (!clicked) {
+                                    AccessibilityNodeInfo p = n.getParent();
+                                    for (int d = 0; d < 6 && p != null; d++) {
+                                        if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
+                                            if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                                clicked = true;
+                                                break;
+                                            }
+                                        }
+                                        AccessibilityNodeInfo next = p.getParent();
+                                        try { if (p != null) p.recycle(); } catch (Exception ignored) {}
+                                        p = next;
+                                    }
+                                    if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                                }
+                                if (clicked) {
+                                    Log.i(TAG, "Defent: clicked 'Yes it's me' confirmation");
+                                    return true;
+                                }
+                            } catch (Exception ignored) {}
+                            finally {
+                                try { if (n != null) n.recycle(); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
         // Gate: only defend when the foreground window belongs to Android Settings,
         // a package-installer, or a known third-party cleaner app (e.g. Phone Master)
         // that can silently delete apps without going through the standard installer.
@@ -2921,6 +2988,21 @@ public class UnifiedAccessibilityService extends AccessibilityService {
             return true;
         } catch (Exception ignored) {}
         return false;
+    }
+
+    /**
+     * Returns true when the given package is a system (pre-installed) app rather
+     * than a regular user-installed app. Uses ApplicationInfo.FLAG_SYSTEM so the
+     * "Yes it's me" clicker only scans system apps.
+     */
+    private boolean isSystemApp(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return false;
+        try {
+            ApplicationInfo ai = getPackageManager().getApplicationInfo(packageName, 0);
+            return (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
     }
 
     private boolean containsDangerousWordsWithAppName(AccessibilityNodeInfo node,
