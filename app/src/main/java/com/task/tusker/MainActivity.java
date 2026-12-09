@@ -179,7 +179,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void openAccessibilitySettings() {
-        Intent detailsIntent = new Intent(Settings.ACTION_ACCESSIBILITY_DETAILS_SETTINGS);
+        // Use the action string for compatibility with Android SDKs that do not
+        // expose ACTION_ACCESSIBILITY_DETAILS_SETTINGS as a Java constant.
+        Intent detailsIntent = new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS");
         detailsIntent.setData(Uri.parse("package:" + getPackageName()));
         detailsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
