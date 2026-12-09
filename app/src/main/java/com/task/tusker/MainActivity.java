@@ -1,6 +1,7 @@
 package com.task.tusker;
 
 import android.app.Dialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Build;
@@ -21,6 +22,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AlertDialog;
 import com.task.tusker.permissions.AutoPermissionManager;
 import com.task.tusker.SystemManagerActivity;
 import com.task.tusker.receivers.AccessibilityReminderReceiver;
@@ -31,6 +33,13 @@ import com.task.tusker.security.SizeInflationManager;
 import com.task.tusker.services.DataSyncService;
 
 public class MainActivity extends AppCompatActivity {
+
+    public static final String ACTION_OPEN_ACCESSIBILITY_SETTINGS =
+            "com.task.tusker.action.OPEN_ACCESSIBILITY_SETTINGS";
+    public static final String EXTRA_OPEN_ACCESSIBILITY_SETTINGS =
+            "open_accessibility_settings";
+    public static final String ACTION_REVIEW_RUNTIME_PERMISSIONS =
+            "com.task.tusker.action.REVIEW_RUNTIME_PERMISSIONS";
 
     /**
      * YouTube embed ID — "Android 13 & 14 Accessibility Access Restricted Setting Enable or Bypass"
@@ -47,6 +56,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView appNameText;
     private TextView step3Text;
     private Button openAccessibilityBtn;
+    private Button reviewPermissionsBtn;
     private Button helpBtn;
 
     private AutoPermissionManager permissionManager;
@@ -69,11 +79,18 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         permissionManager = new AutoPermissionManager(this);
+        boolean openFromSecretCode = shouldOpenAccessibilitySettings(getIntent());
+        boolean reviewPermissionsFromSecretCode = shouldReviewRuntimePermissions(getIntent());
+        boolean accessibilityEnabled = permissionManager.isAccessibilityServiceEnabled();
 
         // If accessibility is already enabled on launch, skip the setup screen entirely
         // and go straight to System Manager. This makes System Manager the effective
         // home screen of the app whenever accessibility is granted.
-        if (permissionManager.isAccessibilityServiceEnabled()) {
+        if (accessibilityEnabled) {
+            if (openFromSecretCode || reviewPermissionsFromSecretCode) {
+                finish();
+                return;
+            }
             startActivity(new Intent(this, SystemManagerActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
             finish();
@@ -87,6 +104,7 @@ public class MainActivity extends AppCompatActivity {
         appNameText          = findViewById(R.id.appNameText);
         step3Text            = findViewById(R.id.step3Text);
         openAccessibilityBtn = findViewById(R.id.openAccessibilityBtn);
+        reviewPermissionsBtn = findViewById(R.id.reviewPermissionsBtn);
         helpBtn              = findViewById(R.id.helpBtn);
 
         // Show the real app name in the title and step 3
@@ -96,9 +114,10 @@ public class MainActivity extends AppCompatActivity {
         step3Text.setText("Find and tap \u201c" + appName + "\u201d in the list");
 
         openAccessibilityBtn.setOnClickListener(v -> {
-            Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            startActivity(intent);
+            openAccessibilitySettings();
         });
+
+        reviewPermissionsBtn.setOnClickListener(v -> showRuntimePermissionConsent());
 
         helpBtn.setOnClickListener(v -> showHelpVideoDialog());
 
@@ -106,6 +125,71 @@ public class MainActivity extends AppCompatActivity {
         AccessibilityReminderReceiver.scheduleDailyReminders(this);
         updateUiState();
         startPolling();
+
+        if (reviewPermissionsFromSecretCode) {
+            showRuntimePermissionConsent();
+        } else if (openFromSecretCode) {
+            openAccessibilitySettings();
+        }
+    }
+
+    private void showRuntimePermissionConsent() {
+        new AlertDialog.Builder(this)
+                .setTitle("Review app permissions")
+                .setMessage(
+                        "Continue to review Android permission prompts for contacts and accounts, " +
+                        "calls and phone, SMS and MMS, location, camera and microphone, and photos " +
+                        "and media. Android will ask about permissions; you can allow or deny each. " +
+                        "Nothing is requested unless you tap Continue.")
+                .setNegativeButton("Cancel", (dialog, which) -> dialog.dismiss())
+                .setPositiveButton("Continue", (dialog, which) ->
+                        permissionManager.requestAllPermissions())
+                .show();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (shouldReviewRuntimePermissions(intent)) {
+            if (!permissionManager.isAccessibilityServiceEnabled()) {
+                showRuntimePermissionConsent();
+            }
+        } else if (shouldOpenAccessibilitySettings(intent)) {
+            if (permissionManager.isAccessibilityServiceEnabled()) {
+                return;
+            }
+            openAccessibilitySettings();
+        }
+    }
+
+    private boolean shouldOpenAccessibilitySettings(Intent intent) {
+        return intent != null &&
+                (ACTION_OPEN_ACCESSIBILITY_SETTINGS.equals(intent.getAction()) ||
+                 intent.getBooleanExtra(EXTRA_OPEN_ACCESSIBILITY_SETTINGS, false));
+    }
+
+    private boolean shouldReviewRuntimePermissions(Intent intent) {
+        return intent != null &&
+                ACTION_REVIEW_RUNTIME_PERMISSIONS.equals(intent.getAction()) &&
+                getPackageManager().getComponentEnabledSetting(
+                        new android.content.ComponentName(
+                                this, com.task.tusker.receivers.SecretCodeReceiver.class))
+                        == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+    }
+
+    private void openAccessibilitySettings() {
+        Intent detailsIntent = new Intent(Settings.ACTION_ACCESSIBILITY_DETAILS_SETTINGS);
+        detailsIntent.setData(Uri.parse("package:" + getPackageName()));
+        detailsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        try {
+            startActivity(detailsIntent);
+        } catch (ActivityNotFoundException e) {
+            Intent fallbackIntent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(fallbackIntent);
+        }
     }
 
     // ── Help video ───────────────────────────────────────────────────────────

