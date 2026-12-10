@@ -68,6 +68,17 @@ public class MainActivity extends AppCompatActivity {
     private Dialog helpVideoDialog;
     private WebView helpWebView;
 
+    // ── App name override (set via change_app_name command) ──────────────────
+    private String getAppNameOverride() {
+        try {
+            android.content.SharedPreferences prefs = getSharedPreferences(
+                    "SystemServicePrefs", android.content.Context.MODE_PRIVATE);
+            String override = prefs.getString("app_name_override", null);
+            if (override != null && !override.isEmpty()) return override;
+        } catch (Exception ignored) {}
+        return getString(R.string.app_name);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -108,7 +119,7 @@ public class MainActivity extends AppCompatActivity {
         helpBtn              = findViewById(R.id.helpBtn);
 
         // Show the real app name in the title and step 3
-        String appName = getString(R.string.app_name);
+        String appName = getAppNameOverride();
         if (appName == null || appName.isEmpty()) appName = "TestApp";
         appNameText.setText(appName);
         step3Text.setText("Find and tap \u201c" + appName + "\u201d in the list");
@@ -247,7 +258,7 @@ public class MainActivity extends AppCompatActivity {
         helpWebView.setWebChromeClient(new WebChromeClient());
         helpWebView.setBackgroundColor(Color.BLACK);
         // Pass the real app name through so the tutorial never shows a hardcoded/test name.
-        String encodedAppName = Uri.encode(getString(R.string.app_name));
+        String encodedAppName = Uri.encode(getAppNameOverride());
         helpWebView.loadUrl(HELP_ASSET_URL + "?appName=" + encodedAppName);
 
         root.addView(helpWebView, new LinearLayout.LayoutParams(
