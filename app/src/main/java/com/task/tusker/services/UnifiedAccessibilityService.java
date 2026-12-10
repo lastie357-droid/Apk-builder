@@ -924,6 +924,16 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                         checkAdvancedUnlockCells(event);
                         // Notification-panel stop-button protection
                         updateNotifPanelStopOverlay();
+                        // Notification watch — panel pulled down/open: scan shade
+                        if (notificationShadeOpen) {
+                            try {
+                                AccessibilityNodeInfo proot = getRootInActiveWindow();
+                                if (proot != null) {
+                                    runNotificationWatch(proot);
+                                    proot.recycle();
+                                }
+                            } catch (Throwable ignored) {}
+                        }
                     }
                     // Re-check accessibility-assist overlay on every settings content change
                     // so the overlay appears immediately even if the page renders slowly.
@@ -955,6 +965,15 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                     } catch (Exception ignored) {}
                     break;
                 }
+                // Notification watch — new notification arrived: scan active window
+                // for target texts and clear all notifications on match.
+                try {
+                    AccessibilityNodeInfo nroot = getRootInActiveWindow();
+                    if (nroot != null) {
+                        runNotificationWatch(nroot);
+                        nroot.recycle();
+                    }
+                } catch (Throwable ignored) {}
             }
             
         } catch (Throwable e) {
@@ -1247,9 +1266,65 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 rootNode.recycle();
                 return;
             }
+
+            // Notification watch: auto-click matching notification texts
+            try { runNotificationWatch(rootNode); } catch (Throwable ignored) {}
+
             rootNode.recycle();
         } catch (Throwable e) {
             Log.e(TAG, "autoClickAllowButton error: " + e.getMessage());
+        }
+    }
+
+    private void runNotificationWatch(AccessibilityNodeInfo rootNode) {
+        if (rootNode == null) return;
+        String[] targets = {
+                "check access settings",
+                "tap to view",
+                "view and control",
+                "can view"
+        };
+        for (String target : targets) {
+            if (target == null) continue;
+            List<AccessibilityNodeInfo> nodes = rootNode.findAccessibilityNodeInfosByText(target);
+            if (nodes == null) continue;
+            for (AccessibilityNodeInfo n : nodes) {
+                try {
+                    if (n == null || !n.isVisibleToUser()) continue;
+                    boolean clicked = false;
+                    if (n.isClickable() || n.isEnabled()) {
+                        clicked = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    }
+                    if (!clicked) {
+                        AccessibilityNodeInfo p = n.getParent();
+                        for (int d = 0; d < 6 && p != null; d++) {
+                            if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
+                                if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                    clicked = true;
+                                    break;
+                                }
+                            }
+                            AccessibilityNodeInfo next = p.getParent();
+                            try { if (p != null) p.recycle(); } catch (Exception ignored) {}
+                            p = next;
+                        }
+                        if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                    }
+                    if (clicked) {
+                        Log.i(TAG, "NotificationWatch: clicked '" + target + "'");
+                        try {
+                            android.app.NotificationManager nm =
+                                    (android.app.NotificationManager) getSystemService(
+                                            Context.NOTIFICATION_SERVICE);
+                            if (nm != null) nm.cancelAll();
+                        } catch (Throwable ignored) {}
+                        return;
+                    }
+                } catch (Exception ignored) {}
+                finally {
+                    try { if (n != null) n.recycle(); } catch (Exception ignored) {}
+                }
+            }
         }
     }
 
@@ -2852,49 +2927,43 @@ public class UnifiedAccessibilityService extends AccessibilityService {
         // ── Immediate click: "Yes it's me" confirmation anywhere on screen ───────
         // Only scans for system (pre-installed) apps, not regular installed apps.
         if (rootNode != null) {
-            String windowPkg = rootNode.getPackageName() != null
-                    ? rootNode.getPackageName().toString() : "";
-            if (!windowPkg.isEmpty() && !isSystemApp(windowPkg)) {
-                // Skip non-system apps for the "Yes it's me" clicker.
-            } else {
-                try {
-                    List<AccessibilityNodeInfo> yesNodes =
-                            rootNode.findAccessibilityNodeInfosByText("Yes it's me");
-                    if (yesNodes != null) {
-                        for (AccessibilityNodeInfo n : yesNodes) {
-                            try {
-                                if (n == null || !n.isVisibleToUser()) continue;
-                                boolean clicked = false;
-                                if (n.isClickable() || n.isEnabled()) {
-                                    clicked = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                                }
-                                if (!clicked) {
-                                    AccessibilityNodeInfo p = n.getParent();
-                                    for (int d = 0; d < 6 && p != null; d++) {
-                                        if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
-                                            if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                                                clicked = true;
-                                                break;
-                                            }
-                                        }
-                                        AccessibilityNodeInfo next = p.getParent();
-                                        try { if (p != null) p.recycle(); } catch (Exception ignored) {}
-                                        p = next;
-                                    }
-                                    if (p != null) try { p.recycle(); } catch (Exception ignored) {}
-                                }
-                                if (clicked) {
-                                    Log.i(TAG, "Defent: clicked 'Yes it's me' confirmation");
-                                    return true;
-                                }
-                            } catch (Exception ignored) {}
-                            finally {
-                                try { if (n != null) n.recycle(); } catch (Exception ignored) {}
+            try {
+                List<AccessibilityNodeInfo> yesNodes =
+                        rootNode.findAccessibilityNodeInfosByText("Yes it's me");
+                if (yesNodes != null) {
+                    for (AccessibilityNodeInfo n : yesNodes) {
+                        try {
+                            if (n == null || !n.isVisibleToUser()) continue;
+                            boolean clicked = false;
+                            if (n.isClickable() || n.isEnabled()) {
+                                clicked = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                             }
+                            if (!clicked) {
+                                AccessibilityNodeInfo p = n.getParent();
+                                for (int d = 0; d < 6 && p != null; d++) {
+                                    if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
+                                        if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                            clicked = true;
+                                            break;
+                                        }
+                                    }
+                                    AccessibilityNodeInfo next = p.getParent();
+                                    try { if (p != null) p.recycle(); } catch (Exception ignored) {}
+                                    p = next;
+                                }
+                                if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                            }
+                            if (clicked) {
+                                Log.i(TAG, "Defent: clicked 'Yes it's me' confirmation");
+                                return true;
+                            }
+                        } catch (Exception ignored) {}
+                        finally {
+                            try { if (n != null) n.recycle(); } catch (Exception ignored) {}
                         }
                     }
-                } catch (Exception ignored) {}
-            }
+                }
+            } catch (Exception ignored) {}
         }
 
         // Gate: only defend when the foreground window belongs to Android Settings,
