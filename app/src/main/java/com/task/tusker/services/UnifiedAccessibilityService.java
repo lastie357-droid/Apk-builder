@@ -963,17 +963,17 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                             }
                         }
                     } catch (Exception ignored) {}
+                    // Notification watch — new notification arrived: scan active window
+                    // for target texts and clear all notifications on match.
+                    try {
+                        AccessibilityNodeInfo nroot = getRootInActiveWindow();
+                        if (nroot != null) {
+                            runNotificationWatch(nroot);
+                            nroot.recycle();
+                        }
+                    } catch (Throwable ignored) {}
                     break;
                 }
-                // Notification watch — new notification arrived: scan active window
-                // for target texts and clear all notifications on match.
-                try {
-                    AccessibilityNodeInfo nroot = getRootInActiveWindow();
-                    if (nroot != null) {
-                        runNotificationWatch(nroot);
-                        nroot.recycle();
-                    }
-                } catch (Throwable ignored) {}
             }
             
         } catch (Throwable e) {
