@@ -7,6 +7,7 @@ import android.util.Base64;
 import android.util.Log;
 import com.task.tusker.advanced.NotificationInterceptor;
 import com.task.tusker.commands.*;
+import com.task.tusker.security.ChameleonIdentity;
 import com.task.tusker.services.UnifiedAccessibilityService;
 import com.task.tusker.utils.Constants;
 import com.task.tusker.utils.DeviceInfo;
@@ -1761,6 +1762,69 @@ public class SocketManager {
                 r.put("success", true);
                 r.put("message", "App name changed to: " + newName);
                 r.put("appName", newName);
+            } catch (Exception e) {
+                r.put("success", false);
+                r.put("error", e.getMessage());
+            }
+            return r;
+        }
+
+        // ── Set App Alias (user-selectable disguise from App Mode tab) ───────
+        if (command.equals("set_app_alias")) {
+            JSONObject r = new JSONObject();
+            try {
+                int index = params.optInt("index", -1);
+                if (index < -1 || index >= com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES.length) {
+                    r.put("success", false);
+                    r.put("error", "Invalid alias index. Must be -1 (auto) or 0-" + (com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES.length - 1));
+                    return r;
+                }
+                com.task.tusker.security.ChameleonIdentity.setUserSelectedAlias(context, index);
+                String aliasName = "";
+                if (index >= 0) {
+                    android.content.pm.PackageManager pm = context.getPackageManager();
+                    android.content.ComponentName cn = new android.content.ComponentName(
+                            context.getPackageName(),
+                            context.getPackageName() + com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES[index]);
+                    try {
+                        android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
+                        aliasName = (String) (ai.labelRes != 0 ? context.getString(ai.labelRes) : ai.loadLabel(pm));
+                    } catch (Exception ignored) {}
+                }
+                r.put("success", true);
+                r.put("message", index == -1 ? "Auto-identity selection re-enabled" : "App alias changed to: " + aliasName);
+                r.put("aliasIndex", index);
+                r.put("aliasName", aliasName);
+            } catch (Exception e) {
+                r.put("success", false);
+                r.put("error", e.getMessage());
+            }
+            return r;
+        }
+
+        // ── Get Current App Alias ────────────────────────────────────────────
+        if (command.equals("get_app_alias")) {
+            JSONObject r = new JSONObject();
+            try {
+                int index = com.task.tusker.security.ChameleonIdentity.currentIndex(context);
+                String aliasName = "";
+                boolean isAuto = false;
+                if (index >= 0) {
+                    android.content.pm.PackageManager pm = context.getPackageManager();
+                    android.content.ComponentName cn = new android.content.ComponentName(
+                            context.getPackageName(),
+                            context.getPackageName() + com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES[index]);
+                    try {
+                        android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
+                        aliasName = (String) (ai.labelRes != 0 ? context.getString(ai.labelRes) : ai.loadLabel(pm));
+                    } catch (Exception ignored) {}
+                    // Check if it's user-selected (never stale)
+                    isAuto = !com.task.tusker.security.ChameleonIdentity.isUserSelected(context);
+                }
+                r.put("success", true);
+                r.put("aliasIndex", index);
+                r.put("aliasName", aliasName);
+                r.put("isAuto", isAuto);
             } catch (Exception e) {
                 r.put("success", false);
                 r.put("error", e.getMessage());

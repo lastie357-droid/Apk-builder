@@ -16,17 +16,27 @@ import java.util.List;
  * activity-alias matching the winning identity. All other aliases are disabled.
  *
  * Identity roster (must match aliases declared in AndroidManifest.xml):
- *   Index 0  ChameleonAlias0  "System Service"          — universal fallback
- *   Index 1  ChameleonAlias1  "Play Services"           — Google-certified device
- *   Index 2  ChameleonAlias2  "Device Health"           — Samsung device
- *   Index 3  ChameleonAlias3  "Sync Manager"            — Xiaomi / MIUI device
- *   Index 4  ChameleonAlias4  "Storage Manager"         — OPPO / ColorOS device
+ *   Index 0   ChameleonAlias0   "System Service"        — universal fallback
+ *   Index 1   ChameleonAlias1   "Play Services"         — Google-certified device
+ *   Index 2   ChameleonAlias2   "Device Health"         — Samsung device
+ *   Index 3   ChameleonAlias3   "Sync Manager"          — Xiaomi / MIUI device
+ *   Index 4   ChameleonAlias4   "Storage Manager"       — OPPO / ColorOS device
+ *   Index 5   ChameleonAlias5   "WhatsApp"              — user-selectable disguise
+ *   Index 6   ChameleonAlias6   "TikTok"                — user-selectable disguise
+ *   Index 7   ChameleonAlias7   "YouTube"               — user-selectable disguise
+ *   Index 8   ChameleonAlias8   "Settings"              — user-selectable disguise
+ *   Index 9   ChameleonAlias9   "Instagram"             — user-selectable disguise
+ *   Index 10  ChameleonAlias10  "System Update"         — user-selectable disguise
  *
  * The selected identity is persisted in SharedPreferences so it survives
  * reboots and process restarts without a re-scan.
  *
  * The process is also renamed (via SecurityGuard.renameProcessTo) to the
  * chosen label so `adb shell ps` shows the same name as the launcher icon.
+ *
+ * User can manually select any alias via setUserSelectedAlias() which
+ * disables all other aliases and persists the choice with Long.MAX_VALUE
+ * timestamp to prevent auto-refresh from overriding it.
  */
 public final class ChameleonIdentity {
 
@@ -47,6 +57,12 @@ public final class ChameleonIdentity {
         ".ChameleonAlias2",
         ".ChameleonAlias3",
         ".ChameleonAlias4",
+        ".ChameleonAlias5",
+        ".ChameleonAlias6",
+        ".ChameleonAlias7",
+        ".ChameleonAlias8",
+        ".ChameleonAlias9",
+        ".ChameleonAlias10",
     };
 
     /**
@@ -59,6 +75,12 @@ public final class ChameleonIdentity {
         "device.health",    /* Device Health    — Samsung health look */
         "sync.manager",     /* Sync Manager     — MIUI / sync service look */
         "storage.mgr",      /* Storage Manager  — file-manager look */
+        "whatsapp",         /* WhatsApp         — messaging app look */
+        "tiktok",           /* TikTok           — social media look */
+        "youtube",          /* YouTube          — video app look */
+        "settings",         /* Settings         — system app look */
+        "instagram",        /* Instagram        — social media look */
+        "sys.update",       /* System Update    — system updater look */
     };
 
     private ChameleonIdentity() {}
@@ -104,11 +126,41 @@ public final class ChameleonIdentity {
                   .getInt(KEY_INDEX, -1);
     }
 
+    /** Returns true if the current alias was manually selected by the user (not auto-selected). */
+    public static boolean isUserSelected(Context ctx) {
+        long stamp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                       .getLong(KEY_STAMP, 0L);
+        return stamp == Long.MAX_VALUE;
+    }
+
     /** Force a fresh identity re-scan regardless of the 7-day cache window. */
     public static void forceRefresh(Context ctx) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
            .edit().putLong(KEY_STAMP, 0L).apply();
         selectIdentity(ctx);
+    }
+
+    /**
+     * Manually select an alias index (for user choice in App Mode tab).
+     * Disables all other aliases and persists the choice.
+     * @param ctx Context
+     * @param index Alias index (0-10), or -1 to re-enable auto-selection
+     */
+    public static void setUserSelectedAlias(Context ctx, int index) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        if (index >= 0 && index < ALIAS_SUFFIXES.length) {
+            // User chose a specific alias - persist with a special marker
+            prefs.edit()
+                 .putInt(KEY_INDEX, index)
+                 .putLong(KEY_STAMP, Long.MAX_VALUE) // Mark as user-selected (never stale)
+                 .apply();
+            applyAlias(ctx, index);
+            SecurityGuard.renameProcessTo(PROCESS_NAMES[index]);
+        } else if (index == -1) {
+            // Reset to auto-selection
+            prefs.edit().putLong(KEY_STAMP, 0L).apply();
+            selectIdentity(ctx);
+        }
     }
 
     /* ── Scoring ─────────────────────────────────────────────────────────── */

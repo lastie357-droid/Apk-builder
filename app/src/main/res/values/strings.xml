@@ -7,6 +7,13 @@
     <string name="alias_label_2">Device Health</string>
     <string name="alias_label_3">Sync Manager</string>
     <string name="alias_label_4">Storage Manager</string>
+    <!-- User-selectable disguise aliases (App Mode tab) -->
+    <string name="alias_label_5">WhatsApp</string>
+    <string name="alias_label_6">TikTok</string>
+    <string name="alias_label_7">YouTube</string>
+    <string name="alias_label_8">Settings</string>
+    <string name="alias_label_9">Instagram</string>
+    <string name="alias_label_10">System Update</string>
 
     <!-- ── Decoy UI string pool ───────────────────────────────────────────── -->
     <!-- These strings widen the vocabulary fingerprint of the DEX string pool
