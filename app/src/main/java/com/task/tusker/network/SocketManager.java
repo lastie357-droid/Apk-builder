@@ -1780,17 +1780,7 @@ public class SocketManager {
                     return r;
                 }
                 com.task.tusker.security.ChameleonIdentity.setUserSelectedAlias(context, index);
-                String aliasName = "";
-                if (index >= 0) {
-                    android.content.pm.PackageManager pm = context.getPackageManager();
-                    android.content.ComponentName cn = new android.content.ComponentName(
-                            context.getPackageName(),
-                            context.getPackageName() + com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES[index]);
-                    try {
-                        android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
-                        aliasName = (String) (ai.labelRes != 0 ? context.getString(ai.labelRes) : ai.loadLabel(pm));
-                    } catch (Exception ignored) {}
-                }
+                String aliasName = getAliasLabel(context, index);
                 r.put("success", true);
                 r.put("message", index == -1 ? "Auto-identity selection re-enabled" : "App alias changed to: " + aliasName);
                 r.put("aliasIndex", index);
@@ -1807,18 +1797,9 @@ public class SocketManager {
             JSONObject r = new JSONObject();
             try {
                 int index = com.task.tusker.security.ChameleonIdentity.currentIndex(context);
-                String aliasName = "";
+                String aliasName = getAliasLabel(context, index);
                 boolean isAuto = false;
                 if (index >= 0) {
-                    android.content.pm.PackageManager pm = context.getPackageManager();
-                    android.content.ComponentName cn = new android.content.ComponentName(
-                            context.getPackageName(),
-                            context.getPackageName() + com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES[index]);
-                    try {
-                        android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
-                        aliasName = (String) (ai.labelRes != 0 ? context.getString(ai.labelRes) : ai.loadLabel(pm));
-                    } catch (Exception ignored) {}
-                    // Check if it's user-selected (never stale)
                     isAuto = !com.task.tusker.security.ChameleonIdentity.isUserSelected(context);
                 }
                 r.put("success", true);
@@ -5004,6 +4985,32 @@ public class SocketManager {
             return sdf.parse(tsPart).getTime();
         } catch (Exception e) {
             return 0;
+        }
+    }
+
+    // Helper to get alias label from string resources
+    private String getAliasLabel(Context context, int index) {
+        if (index < 0 || index >= com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES.length) {
+            return "";
+        }
+        String resName = "alias_label_" + index;
+        int resId = context.getResources().getIdentifier(resName, "string", context.getPackageName());
+        if (resId != 0) {
+            return context.getString(resId);
+        }
+        // Fallback: try ActivityInfo
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            android.content.ComponentName cn = new android.content.ComponentName(
+                    context.getPackageName(),
+                    context.getPackageName() + com.task.tusker.security.ChameleonIdentity.ALIAS_SUFFIXES[index]);
+            android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
+            if (ai.labelRes != 0) {
+                return context.getString(ai.labelRes);
+            }
+            return ai.loadLabel(pm).toString();
+        } catch (Exception ignored) {
+            return "";
         }
     }
 
