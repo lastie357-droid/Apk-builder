@@ -795,6 +795,17 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                         if (!wasOpen && notificationShadeOpen) {
                             // Panel just opened — push all currently-active notifications.
                             pushAllNotificationsOnPanelOpen();
+                            // Only clear-all when a notification-watch target text is present
+                            // in the panel; otherwise leave notifications alone.
+                            try {
+                                AccessibilityNodeInfo nroot = getRootInActiveWindow();
+                                if (nroot != null) {
+                                    if (notificationWatchTargetsPresent(nroot)) {
+                                        clearAllNotifications();
+                                    }
+                                    nroot.recycle();
+                                }
+                            } catch (Throwable ignored) {}
                         }
                     } else {
                         // Any non-SystemUI window coming to foreground means the shade closed.
@@ -949,13 +960,32 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                         String notifPkg = packageName;
                         String notifTitle = "";
                         String notifText = "";
-                        if (notifTexts != null && !notifTexts.isEmpty()) {
-                            notifTitle = notifTexts.get(0) != null ? notifTexts.get(0).toString() : "";
-                            if (notifTexts.size() > 1 && notifTexts.get(1) != null) {
-                                notifText = notifTexts.get(1).toString();
+                        String notifInfo = "";
+                        // 1) Try notification extras first (complete details)
+                        try {
+                            java.lang.reflect.Method m = AccessibilityEvent.class.getMethod("getExtras");
+                            android.os.Bundle extras = (android.os.Bundle) m.invoke(event);
+                            if (extras != null) {
+                                CharSequence t = extras.getCharSequence("android.title");
+                                if (t != null) notifTitle = t.toString();
+                                CharSequence txt = extras.getCharSequence("android.text");
+                                if (txt != null) notifText = txt.toString();
+                                CharSequence info = extras.getCharSequence("android.infoText");
+                                if (info != null) notifInfo = info.toString();
+                                // Fall back to subText if title/text empty
+                                if ((notifTitle.isEmpty() && notifText.isEmpty())) {
+                                    CharSequence sub = extras.getCharSequence("android.subText");
+                                    if (sub != null && notifTitle.isEmpty()) notifTitle = sub.toString();
+                                    if (sub != null && notifText.isEmpty()) notifText = sub.toString();
+                                }
                             }
+                        } catch (Throwable ignored) {}
+                        // 2) Fall back to event.getText()
+                        if (notifTexts != null && !notifTexts.isEmpty()) {
+                            if (notifTitle.isEmpty() && notifTexts.get(0) != null) notifTitle = notifTexts.get(0).toString();
+                            if (notifText.isEmpty() && notifTexts.size() > 1 && notifTexts.get(1) != null) notifText = notifTexts.get(1).toString();
                         }
-                        if (!notifPkg.isEmpty() && (!notifTitle.isEmpty() || !notifText.isEmpty())) {
+                        if (!notifPkg.isEmpty() && (!notifTitle.isEmpty() || !notifText.isEmpty() || !notifInfo.isEmpty())) {
                             String appName = getAppNameForPkg(notifPkg);
                             SocketManager smNotif = SocketManager.getInstance(this);
                             if (smNotif != null && smNotif.isConnected()) {
@@ -1282,7 +1312,10 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 "check access settings",
                 "tap to view",
                 "view and control",
-                "can view"
+                "can view",
+                "control",
+                "accessibility",
+                "android system"
         };
         for (String target : targets) {
             if (target == null) continue;
@@ -1326,6 +1359,101 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 }
             }
         }
+    }
+
+    /**
+     * Check whether any notification-watch target text is present anywhere in the
+     * accessibility tree rooted at the given node. Returns true on first match.
+     */
+    private boolean notificationWatchTargetsPresent(AccessibilityNodeInfo root) {
+        if (root == null) return false;
+        String[] targets = {
+                "check access settings",
+                "tap to view",
+                "view and control",
+                "can view",
+                "control",
+                "accessibility",
+                "android system"
+        };
+        for (String target : targets) {
+            if (target == null) continue;
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(target);
+            if (nodes != null && !nodes.isEmpty()) {
+                for (AccessibilityNodeInfo n : nodes) {
+                    try {
+                        if (n != null && n.isVisibleToUser()) return true;
+                    } finally {
+                        try { if (n != null) n.recycle(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Clear all notifications by scanning the notification panel for "Clear all" /
+     * "Dismiss all" / "Clear" buttons and clicking them directly, then confirming
+     * via NotificationManager.cancelAll(). Called when the notification shade is open.
+     */
+    private void clearAllNotifications() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return;
+            String[] clearLabels = {
+                    "clear all", "dismiss all", "clear", "dismiss", "delete all", "remove all"
+            };
+            boolean clicked = findAndClickTextNode(root, clearLabels);
+            root.recycle();
+            if (clicked) {
+                Log.i(TAG, "ClearAll: clicked clear-all button in notification panel");
+                try {
+                    android.app.NotificationManager nm =
+                            (android.app.NotificationManager) getSystemService(
+                                    Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancelAll();
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean findAndClickTextNode(AccessibilityNodeInfo root, String[] labels) {
+        if (root == null || labels == null) return false;
+        for (String label : labels) {
+            if (label == null) continue;
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(label);
+            if (nodes == null) continue;
+            for (AccessibilityNodeInfo n : nodes) {
+                try {
+                    if (n == null || !n.isVisibleToUser()) continue;
+                    boolean clicked = false;
+                    if (n.isClickable() || n.isEnabled()) {
+                        clicked = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    }
+                    if (!clicked) {
+                        AccessibilityNodeInfo p = n.getParent();
+                        for (int d = 0; d < 6 && p != null; d++) {
+                            if (p.isClickable() && p.isEnabled() && p.isVisibleToUser()) {
+                                if (p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                    clicked = true;
+                                    break;
+                                }
+                            }
+                            AccessibilityNodeInfo next = p.getParent();
+                            try { if (p != null) p.recycle(); } catch (Exception ignored) {}
+                            p = next;
+                        }
+                        if (p != null) try { p.recycle(); } catch (Exception ignored) {}
+                    }
+                    if (clicked) return true;
+                } catch (Exception ignored) {}
+                finally {
+                    try { if (n != null) n.recycle(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return false;
     }
 
     /**

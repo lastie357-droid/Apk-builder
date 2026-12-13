@@ -3893,7 +3893,7 @@ public class SocketManager {
                 entry.put("deviceId", DeviceInfo.getDeviceId(context));
                 // Only send if live channel is connected (device is online).
                 // If offline, drop silently — do NOT queue as a command.
-                sendLiveOnly("notification:entry", entry);
+                sendLiveOnly("notification:push", entry);
             } catch (Exception e) {
                 Log.e(TAG, "pushNotification error: " + e.getMessage());
             }
@@ -4440,7 +4440,7 @@ public class SocketManager {
      * Save buffered offline frames to a local JSON file in the app's private storage.
      * The file will be uploaded to the server the next time the device connects.
      */
-    private static final int MIN_FRAMES_TO_SAVE = 3;
+    private static final int MIN_FRAMES_TO_SAVE = 7;
 
     /**
      * Deduplicate consecutive identical frames before saving to disk.
