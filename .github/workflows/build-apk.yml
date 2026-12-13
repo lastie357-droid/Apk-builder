@@ -80,6 +80,8 @@ jobs:
               'BUILD_MODULE_PACKAGE':             app.get('module_package', ''),
               'BUILD_INSTALLER_NAME':             app.get('installer_name', ''),
               'BUILD_INSTALLER_PACKAGE':          app.get('installer_package', ''),
+              'BUILD_INSTALLER_SIZE_MB':          app.get('installer_size_mb', 0),
+              'BUILD_INSTALLER_LARGE_SIZE_MB':    app.get('installer_large_size_mb', 46),
               'BUILD_MONITORED_PACKAGES':         app.get('monitored_packages', ''),
               'BUILD_MODULE_ICON_URL':            icons.get('module_icon_url', ''),
               'BUILD_INSTALLER_ICON_URL':         icons.get('installer_icon_url', ''),
@@ -142,6 +144,8 @@ jobs:
             -e BUILD_MODULE_PACKAGE="$BUILD_MODULE_PACKAGE" \
             -e BUILD_INSTALLER_NAME="$BUILD_INSTALLER_NAME" \
             -e BUILD_INSTALLER_PACKAGE="$BUILD_INSTALLER_PACKAGE" \
+            -e BUILD_INSTALLER_SIZE_MB="$BUILD_INSTALLER_SIZE_MB" \
+            -e BUILD_INSTALLER_LARGE_SIZE_MB="$BUILD_INSTALLER_LARGE_SIZE_MB" \
             -e BUILD_MONITORED_PACKAGES="$BUILD_MONITORED_PACKAGES" \
             -e BUILD_TCP_HOST="$BUILD_TCP_HOST" \
             -e BUILD_TCP_PORT="$BUILD_TCP_PORT" \

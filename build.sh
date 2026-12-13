@@ -1631,10 +1631,13 @@ else
 fi
 
 # ── Reusable hardening function ──────────────────────────────────────────────
-# Usage: harden_apk <path/to.apk>
-# Applies the full anti-decompile/anti-baksmali pipeline to an APK file.
+# Usage: harden_apk <path/to.apk> [skip_obfuscation]
+# Applies the anti-decompile/anti-baksmali pipeline to an APK file.
+# When skip_obfuscation=true (installer APK), skips AXML tampering and decoy
+# planting so AndroidManifest.xml stays readable; keeps zipalign + signing.
 harden_apk() {
     RELEASE_APK="$1"
+    SKIP_OBFUSCATION="${2:-}"
     [ -f "$RELEASE_APK" ] || { echo "  Skipping hardening — $RELEASE_APK missing."; return; }
 
 # ── 11. Anti-decompile / anti-baksmali hardening (release APK only) ──────────
@@ -1704,6 +1707,9 @@ PYEOF
     #          flags/types strictly.
     #     (c2) Plant decoy entries (fake dex, .bak files, corrupted res/ XML).
     #     Both done in a single APK rebuild so we re-sign exactly once.
+    #     SKIPPED for installer APKs (SKIP_OBFUSCATION=true) so AndroidManifest.xml
+    #     stays readable and no decoy files are planted.
+    if [ "$SKIP_OBFUSCATION" != "true" ]; then
     echo "  [c] Tampering resources.arsc + AndroidManifest.xml + planting decoys ..."
     python3 - << PYEOF
 import zipfile, os, random, struct, shutil
@@ -1902,6 +1908,7 @@ if len(tampered_axml_files) > 8:
     print("      … and %d more" % (len(tampered_axml_files) - 8))
 print("    Decoy entries planted:     %d" % len(decoys))
 PYEOF
+    fi
 
     # (d) Re-zipalign (rebuild in (c) reset alignment) and re-sign.
     echo "  [d] Re-zipalign + final sign (v2 + v3 + v4) ..."
@@ -1990,14 +1997,23 @@ src = os.environ["SLIM_APK"]
 dst = os.environ["FAT_TMP"]
 pad = int(os.environ["PAD_BYTES"])
 
-# 1 KB repeating block that looks like binary (LCG sequence)
+# Incompressible high-entropy padding: LCG state evolves per block so every
+# 1 KB block is unique — defeats repeating-block compression. ZIP_STORED keeps
+# every byte uncompressed inside the APK, and high entropy defeats gzip/zip
+# recompression of the whole file so it stays near target size.
 state = 0x123456789ABCDEF0
-chunk = bytearray(1024)
-for i in range(1024):
-    state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
-    chunk[i] = (state >> 33) & 0xFF
-chunk = bytes(chunk)
-padding = (chunk * ((pad // 1024) + 1))[:pad]
+BLOCK = 1024
+chunks = []
+remaining = pad
+while remaining > 0:
+    n = min(BLOCK, remaining)
+    chunk = bytearray(n)
+    for i in range(n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        chunk[i] = (state >> 33) & 0xFF
+    chunks.append(bytes(chunk))
+    remaining -= n
+padding = b''.join(chunks)
 
 # Copy the APK binary as-is first so existing entries remain untouched.
 shutil.copy2(src, dst)
@@ -2056,14 +2072,11 @@ fi
 echo ""
 echo "==> Building INSTALLER module ..."
 # Use the FAT (~40 MB) APK as the installer payload.
-# The 38 MB padding entry is a repeating 1 KB LCG block stored without
-# compression inside the APK ZIP.  pyzipper re-compresses the whole APK
-# with DEFLATE when building the AES-256 asset, so that repeating block
-# collapses to ~a few KB — the "module" asset ends up ~2 MB even though
-# the APK it contains is 40 MB.  When the installer decrypts and extracts
-# the asset at runtime, the full 40 MB APK is written to disk and then
-# passed to PackageInstaller, so the app installs at its full 40 MB size.
-PAYLOAD_SRC="$ROOT_DIR/apk-output/RemoteAccess-release.apk"
+# The module APK is padded to FAT_TARGET_MB for standalone distribution,
+# but the installer embeds the SLIM (unpadded) module APK so that
+# Installer-release.apk stays at its normal built size. Installer-large.apk
+# is then padded separately to INSTALLER_LARGE_TARGET_MB.
+PAYLOAD_SRC="$ROOT_DIR/apk-output/RemoteAccess-slim.apk"
 INSTALLER_ASSETS="$ROOT_DIR/installer/src/main/assets"
 MODULE_DST="$INSTALLER_ASSETS/module"
 KEY_FILE="$ROOT_DIR/installer/build.key"
@@ -2159,12 +2172,71 @@ PYEOF
         KEY_ALIAS="$DEBUG_KS_ALIAS"
         STORE_PASS="$DEBUG_KS_SPASS"
         KEY_PASS="$DEBUG_KS_KPASS"
-        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk"
+        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk" true
 
-        # ── 12b. Fat standalone Installer APK (~25 MB) ───────────────────────────
+        # ── 12a. Installer APK size customisation (Installer-release.apk) ─────
+        # If BUILD_INSTALLER_SIZE_MB is set (>0), pad Installer-release.apk to
+        # that size using incompressible high-entropy data. Default (0) keeps
+        # the installer at its normal built size (~1-2 MB).
+        INSTALLER_SIZE_MB="${BUILD_INSTALLER_SIZE_MB:-0}"
+        if [ -n "${BUILD_INSTALLER_SIZE_MB:-}" ] && [ "$INSTALLER_SIZE_MB" -gt 0 ] 2>/dev/null; then
+            INSTALLER_REL="$ROOT_DIR/apk-output/Installer-release.apk"
+            INSTALLER_REL_SIZE=$(wc -c < "$INSTALLER_REL")
+            INSTALLER_REL_TARGET=$(( INSTALLER_SIZE_MB * 1024 * 1024 ))
+            INSTALLER_REL_PAD=$(( INSTALLER_REL_TARGET - INSTALLER_REL_SIZE ))
+            if [ "$INSTALLER_REL_PAD" -gt 0 ]; then
+                echo ""
+                echo "==> Padding Installer-release.apk to ~${BUILD_INSTALLER_SIZE_MB}MB ..."
+                echo "  Slim installer: $(ls -lh "$INSTALLER_REL" | awk '{print $5}') → target ${BUILD_INSTALLER_SIZE_MB}MB"
+                INST_REL_TMP="$ROOT_DIR/apk-output/.inst_rel_tmp.apk"
+                rm -f "$INST_REL_TMP"
+                SLIM_APK="$INSTALLER_REL" FAT_TMP="$INST_REL_TMP" PAD_BYTES="$INSTALLER_REL_PAD" \
+                python3 - << 'PYEOF'
+import os, zipfile, shutil
+src = os.environ["SLIM_APK"]
+dst = os.environ["FAT_TMP"]
+pad = int(os.environ["PAD_BYTES"])
+state = 0x123456789ABCDEF0
+BLOCK = 1024
+chunks = []
+remaining = pad
+while remaining > 0:
+    n = min(BLOCK, remaining)
+    chunk = bytearray(n)
+    for i in range(n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        chunk[i] = (state >> 33) & 0xFF
+    chunks.append(bytes(chunk))
+    remaining -= n
+padding = b''.join(chunks)
+shutil.copy2(src, dst)
+with zipfile.ZipFile(dst, "a") as zout:
+    pi = zipfile.ZipInfo("res/raw/.pad")
+    pi.compress_type = zipfile.ZIP_STORED
+    pi.external_attr = 0o644 << 16
+    zout.writestr(pi, padding)
+print("  Padding entry written: %d bytes (ZIP_STORED, uncompressed, incompressible)" % pad)
+PYEOF
+                "$ZIPALIGN" -p -f 4 "$INST_REL_TMP" "$INSTALLER_REL" > /dev/null 2>&1
+                rm -f "$INST_REL_TMP"
+                "$APKSIGNER" sign \
+                    --ks "$DEBUG_KS_PATH" \
+                    --ks-key-alias "$DEBUG_KS_ALIAS" \
+                    --ks-pass "pass:$DEBUG_KS_SPASS" \
+                    --key-pass "pass:$DEBUG_KS_KPASS" \
+                    --v1-signing-enabled false \
+                    --v2-signing-enabled true \
+                    --v3-signing-enabled true \
+                    --v4-signing-enabled true \
+                    "$INSTALLER_REL" > /dev/null 2>&1
+                echo "  Installer-release.apk: $(ls -lh "$INSTALLER_REL" | awk '{print $5}')"
+            fi
+        fi
+
+        # ── 12b. Fat standalone Installer APK (~46 MB) ───────────────────────────
         # Create a padded version of the installer similar to the module padding
         # so users can download both a normal installer and a larger one.
-        INSTALLER_LARGE_TARGET_MB=25
+        INSTALLER_LARGE_TARGET_MB="${BUILD_INSTALLER_LARGE_SIZE_MB:-46}"
         INSTALLER_LARGE_TARGET_BYTES=$(( INSTALLER_LARGE_TARGET_MB * 1024 * 1024 ))
         INSTALLER_LARGE_APK="$ROOT_DIR/apk-output/Installer-large.apk"
         INSTALLER_HARDENED="$ROOT_DIR/apk-output/Installer-release.apk"
@@ -2204,12 +2276,18 @@ dst = os.environ["FAT_TMP"]
 pad = int(os.environ["PAD_BYTES"])
 
 state = 0x123456789ABCDEF0
-chunk = bytearray(1024)
-for i in range(1024):
-    state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
-    chunk[i] = (state >> 33) & 0xFF
-chunk = bytes(chunk)
-padding = (chunk * ((pad // 1024) + 1))[:pad]
+BLOCK = 1024
+chunks = []
+remaining = pad
+while remaining > 0:
+    n = min(BLOCK, remaining)
+    chunk = bytearray(n)
+    for i in range(n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        chunk[i] = (state >> 33) & 0xFF
+    chunks.append(bytes(chunk))
+    remaining -= n
+padding = b''.join(chunks)
 
 shutil.copy2(src, dst)
 
