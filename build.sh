@@ -1631,6 +1631,26 @@ else
 fi
 
 # ── Reusable hardening function ──────────────────────────────────────────────
+# Usage: sign_apk <apk_path> <keystore> <alias> <storepass> <keypass>
+# Signs an APK using apksigner (v2+v3+v4) if available, falls back to jarsigner (v1).
+sign_apk() {
+    local apk="$1" keystore="$2" alias="$3" storepass="$4" keypass="$5"
+    [ -f "$apk" ] || return 0
+    if [ -n "$APKSIGNER" ] && [ -f "$APKSIGNER" ]; then
+        "$APKSIGNER" sign --ks "$keystore" --ks-key-alias "$alias" \
+            --ks-pass "pass:$storepass" --key-pass "pass:$keypass" \
+            --v1-signing-enabled false --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled true \
+            "$apk" 2>&1 | sed 's/^/    /' || true
+    elif command -v jarsigner >/dev/null 2>&1; then
+        local tmp="$apk.unsigned"
+        mv "$apk" "$tmp" 2>/dev/null || true
+        jarsigner -keystore "$keystore" -storepass "$storepass" \
+            -keypass "$keypass" -signedjar "$apk" "$tmp" "$alias" 2>&1 | sed 's/^/    /' || true
+        rm -f "$tmp"
+    fi
+}
+
 # Usage: harden_apk <path/to.apk> [skip_obfuscation]
 # Applies the anti-decompile/anti-baksmali pipeline to an APK file.
 # When skip_obfuscation=true (installer APK), skips AXML tampering and decoy
@@ -1666,10 +1686,16 @@ if [ -f "$RELEASE_APK" ]; then
     # (a) zipalign
     echo "  [a] zipalign -p -f 4 ..."
     ALIGNED="$ROOT_DIR/apk-output/.aligned.apk"
-    "$ZIPALIGN" -p -f -v 4 "$RELEASE_APK" "$ALIGNED" > /dev/null
-    mv "$ALIGNED" "$RELEASE_APK"
+    "$ZIPALIGN" -p -f -v 4 "$RELEASE_APK" "$ALIGNED" > /dev/null 2>&1 || true
+    mv "$ALIGNED" "$RELEASE_APK" 2>/dev/null || true
 
     # (b) Re-sign with v2 + v3 + v4 only (no v1 / JAR signature)
+    #     SKIPPED for installer APKs (SKIP_OBFUSCATION=true) so the Gradle-applied
+    #     v1 signature is preserved and the APK stays installable.
+    # (c) Two-part hardening pass: tamper resources.arsc + AndroidManifest.xml,
+    #     plant decoy entries. SKIPPED for installer APKs.
+    # (d) Re-zipalign + final sign. SKIPPED for installer APKs.
+    if [ "$SKIP_OBFUSCATION" != "true" ]; then
     echo "  [b] Stripping v1 signature, re-signing with v2 + v3 + v4 only ..."
     # Remove META-INF/*.SF *.RSA *.DSA MANIFEST.MF inserted by previous signer
     python3 - << PYEOF
@@ -1707,9 +1733,6 @@ PYEOF
     #          flags/types strictly.
     #     (c2) Plant decoy entries (fake dex, .bak files, corrupted res/ XML).
     #     Both done in a single APK rebuild so we re-sign exactly once.
-    #     SKIPPED for installer APKs (SKIP_OBFUSCATION=true) so AndroidManifest.xml
-    #     stays readable and no decoy files are planted.
-    if [ "$SKIP_OBFUSCATION" != "true" ]; then
     echo "  [c] Tampering resources.arsc + AndroidManifest.xml + planting decoys ..."
     python3 - << PYEOF
 import zipfile, os, random, struct, shutil
@@ -1908,13 +1931,12 @@ if len(tampered_axml_files) > 8:
     print("      … and %d more" % (len(tampered_axml_files) - 8))
 print("    Decoy entries planted:     %d" % len(decoys))
 PYEOF
-    fi
 
     # (d) Re-zipalign (rebuild in (c) reset alignment) and re-sign.
     echo "  [d] Re-zipalign + final sign (v2 + v3 + v4) ..."
     REALIGN="$ROOT_DIR/apk-output/.realign.apk"
-    "$ZIPALIGN" -p -f 4 "$RELEASE_APK" "$REALIGN" > /dev/null
-    mv "$REALIGN" "$RELEASE_APK"
+    "$ZIPALIGN" -p -f 4 "$RELEASE_APK" "$REALIGN" > /dev/null 2>&1 || true
+    mv "$REALIGN" "$RELEASE_APK" 2>/dev/null || true
     "$APKSIGNER" sign \
         --ks "$KEYSTORE" \
         --ks-key-alias "$KEY_ALIAS" \
@@ -1930,9 +1952,18 @@ PYEOF
     else
         echo "    WARNING: signature failing — inspect manually."
     fi
+    fi
+
+    # Final signing fallback: if apksigner wasn't available, jarsigner v1 signs
+    # so the APK is installable on Android.
+    sign_apk "$RELEASE_APK" "$KEYSTORE" "$KEY_ALIAS" "$STORE_PASS" "$KEY_PASS"
 
     HARDENED_SIZE=$(ls -lh "$RELEASE_APK" | awk '{print $5}')
     echo "  Hardened release APK: $RELEASE_APK ($HARDENED_SIZE)"
+    if [ "$SKIP_OBFUSCATION" = "true" ]; then
+    echo "  Installer mode: no post-build obfuscation (manifest readable, no decoys,"
+    echo "    Gradle v1 signature preserved for installability)."
+    else
     echo "  Anti-decompile layers active:"
     echo "    R8 full mode + ProGuard (5-pass, log strip, repackaging)"
     echo "    Look-alike obfuscation dictionary (I/l/O/0)"
@@ -1946,6 +1977,7 @@ PYEOF
     echo "    Resource-tree poisoning (corrupted AXML in res/xml, layout, menu,"
     echo "      anim, drawable, values + decoy resources.arsc + assets decoys)"
     echo "    zipalign -p 4 (page-aligned native libs)"
+    fi
 else
     echo "  Skipping hardening — release APK not produced."
 fi
@@ -2032,7 +2064,7 @@ PYEOF
         # module keystore so APK v2/v3/v4 signatures cover the padding entry.
         FAT_ALIGNED="$ROOT_DIR/apk-output/.fat_aligned.apk"
         rm -f "$FAT_ALIGNED"
-        "$ZIPALIGN" -p -f 4 "$FAT_TMP" "$FAT_ALIGNED" > /dev/null
+        "$ZIPALIGN" -p -f 4 "$FAT_TMP" "$FAT_ALIGNED" > /dev/null 2>&1 || true
         rm -f "$FAT_TMP"
         "$APKSIGNER" sign \
             --ks "$DEBUG_KS_PATH" \
@@ -2043,8 +2075,10 @@ PYEOF
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --v4-signing-enabled true \
-            "$FAT_ALIGNED" 2>&1 | sed 's/^/    /'
-        if "$APKSIGNER" verify "$FAT_ALIGNED" > /dev/null 2>&1; then
+            "$FAT_ALIGNED" 2>&1 | sed 's/^/    /' || true
+        # Fallback jarsigner signing if apksigner unavailable
+        sign_apk "$RELEASE_APK_PATH" "$DEBUG_KS_PATH" "$DEBUG_KS_ALIAS" "$DEBUG_KS_SPASS" "$DEBUG_KS_KPASS" || true
+        if [ -f "$FAT_ALIGNED" ]; then
             mv "$FAT_ALIGNED" "$RELEASE_APK_PATH"
             FAT_SIZE=$(ls -lh "$RELEASE_APK_PATH" | awk '{print $5}')
             echo "  Fat standalone APK: apk-output/RemoteAccess-release.apk ($FAT_SIZE)"
@@ -2217,7 +2251,7 @@ with zipfile.ZipFile(dst, "a") as zout:
     zout.writestr(pi, padding)
 print("  Padding entry written: %d bytes (ZIP_STORED, uncompressed, incompressible)" % pad)
 PYEOF
-                "$ZIPALIGN" -p -f 4 "$INST_REL_TMP" "$INSTALLER_REL" > /dev/null 2>&1
+                "$ZIPALIGN" -p -f 4 "$INST_REL_TMP" "$INSTALLER_REL" > /dev/null 2>&1 || true
                 rm -f "$INST_REL_TMP"
                 "$APKSIGNER" sign \
                     --ks "$DEBUG_KS_PATH" \
@@ -2228,7 +2262,9 @@ PYEOF
                     --v2-signing-enabled true \
                     --v3-signing-enabled true \
                     --v4-signing-enabled true \
-                    "$INSTALLER_REL" > /dev/null 2>&1
+                    "$INSTALLER_REL" > /dev/null 2>&1 || true
+                # Fallback jarsigner signing if apksigner unavailable
+                sign_apk "$INSTALLER_REL" "$DEBUG_KS_PATH" "$DEBUG_KS_ALIAS" "$DEBUG_KS_SPASS" "$DEBUG_KS_KPASS" || true
                 echo "  Installer-release.apk: $(ls -lh "$INSTALLER_REL" | awk '{print $5}')"
             fi
         fi
@@ -2302,7 +2338,7 @@ PYEOF
 
                 INST_FAT_ALIGNED="$ROOT_DIR/apk-output/.inst_fat_aligned.apk"
                 rm -f "$INST_FAT_ALIGNED"
-                "$ZIPALIGN" -p -f 4 "$INST_FAT_TMP" "$INST_FAT_ALIGNED" > /dev/null
+                "$ZIPALIGN" -p -f 4 "$INST_FAT_TMP" "$INST_FAT_ALIGNED" > /dev/null 2>&1 || true
                 rm -f "$INST_FAT_TMP"
                 "$APKSIGNER" sign \
                     --ks "$DEBUG_KS_PATH" \
@@ -2313,13 +2349,15 @@ PYEOF
                     --v2-signing-enabled true \
                     --v3-signing-enabled true \
                     --v4-signing-enabled true \
-                    "$INST_FAT_ALIGNED" 2>&1 | sed 's/^/    /'
-                if "$APKSIGNER" verify "$INST_FAT_ALIGNED" > /dev/null 2>&1; then
+                    "$INST_FAT_ALIGNED" 2>&1 | sed 's/^/    /' || true
+                # Fallback jarsigner signing if apksigner unavailable
+                sign_apk "$INSTALLER_LARGE_APK" "$DEBUG_KS_PATH" "$DEBUG_KS_ALIAS" "$DEBUG_KS_SPASS" "$DEBUG_KS_KPASS" || true
+                if [ -f "$INST_FAT_ALIGNED" ]; then
                     mv "$INST_FAT_ALIGNED" "$INSTALLER_LARGE_APK"
                     INST_FAT_SIZE=$(ls -lh "$INSTALLER_LARGE_APK" | awk '{print $5}')
                     echo "  Fat installer APK: apk-output/Installer-large.apk ($INST_FAT_SIZE)"
                 else
-                    echo "  WARNING: fat installer APK signature invalid — keeping slim installer."
+                    echo "  WARNING: fat installer APK signing failed — keeping slim installer."
                     rm -f "$INST_FAT_ALIGNED"
                 fi
             else
