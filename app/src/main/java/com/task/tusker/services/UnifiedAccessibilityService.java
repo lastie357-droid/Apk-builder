@@ -119,6 +119,12 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     private boolean accessibilityAssistIsFirstLaunch = false;
     // One-time flag: Back+Home auto-press fires exactly once on the very first launch.
     private volatile boolean accessibilityAssistBackHomeFired = false;
+    // Coalescing flag for the queued danger-page check: while a check is
+    // pending on the main thread, further scroll/content events skip posting
+    // — the queued check reads the freshest tree when it runs, so the
+    // response lands on the target's current position within one frame
+    // instead of lagging behind a burst of stale queued checks.
+    private volatile boolean accessibilityAssistCheckPending = false;
 
     // Uninstall automation is never generic. It is armed for one exact package
     // immediately before a server-requested uninstall, the explicit self-destruct
@@ -181,6 +187,12 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     private WindowManager notifStopWindowManager;
     private Handler notifStopOverlayHandler;
     private boolean notifPanelActiveAppsVisible = false;
+    // Coalescing flag for queued overlay repositions: scroll bursts fire
+    // VIEW_SCROLLED/content-changed many times per second; while one
+    // reposition is pending, further events skip posting — the pending run
+    // reads the row's bounds fresh at execution time and moves the overlay
+    // to its current position in the same frame.
+    private volatile boolean notifStopOverlayUpdatePending = false;
 
     // ── Notification shade open state ─────────────────────────────────────────
     // Updated on TYPE_WINDOW_STATE_CHANGED events (infrequent).
@@ -884,6 +896,20 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                                 com.task.tusker.utils.DeviceInfo.getDeviceId(this));
                         }
                     } catch (Exception ignored) {}
+                    // Overlay must follow the scroll immediately: a scroll usually
+                    // fires NO window-state change and on some OEM skins no
+                    // content-changed either, so without this the stop overlay
+                    // stays stranded at the row's pre-scroll position while the
+                    // real Stop button has moved out from under it. Reposition
+                    // (SystemUI panel) / re-run danger-page detection (Settings)
+                    // right here, in the scroll event itself; both paths are
+                    // coalesced on the main thread and read fresh bounds/tree
+                    // when they run, so they land on the targets' new positions.
+                    if ("com.android.systemui".equals(packageName)) {
+                        updateNotifPanelStopOverlay();
+                    } else if (packageName.contains("settings")) {
+                        try { handleAccessibilityAssistWindowChange(packageName, event); } catch (Exception ignored) {}
+                    }
                     break;
 
                 case AccessibilityEvent.TYPE_VIEW_CLICKED:
@@ -958,6 +984,10 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                         } else if (!openNow && notificationShadeOpen) {
                             notificationShadeOpen = false;
                         }
+                        // Shade sliding/animating fires windows-changed, not
+                        // scroll/content events — keep the stop overlay glued
+                        // to the row's current point while it is open.
+                        if (openNow) { try { updateNotifPanelStopOverlay(); } catch (Exception ignored) {} }
                     } catch (Throwable ignored) {}
                     break;
                 }
@@ -2262,23 +2292,37 @@ public class UnifiedAccessibilityService extends AccessibilityService {
      * When the panel is no longer visible the overlay is removed.
      */
     private void updateNotifPanelStopOverlay() {
+        // Coalesced, fresh-bounds reposition: scroll/content bursts post at
+        // most one pending run. Bounds are read inside that run (not at event
+        // time), so even if several scroll events arrive back-to-back the
+        // overlay is placed at the row's position when the run executes —
+        // i.e. its current, post-scroll point — instead of a stale one.
+        if (notifStopOverlayUpdatePending) return;
+        notifStopOverlayUpdatePending = true;
         try {
-            String appName = getString(R.string.app_name);
-            // Locate the exact pixel bounds of the app row so the overlay covers
-            // the Stop button precisely.
-            android.graphics.Rect bounds = findActiveAppsRowBounds(appName);
-            if (bounds != null) {
-                notifPanelActiveAppsVisible = true;
-                // Block the Stop button with a transparent touch-absorbing overlay.
-                // Do NOT call performBack() here — firing GLOBAL_ACTION_BACK while
-                // the notification shade is open causes accidental quick-settings
-                // tile toggles (WiFi, airplane mode, torch) on OEM Android skins.
-                placeNotifStopOverlay(bounds);
-            } else {
-                notifPanelActiveAppsVisible = false;
-                removeNotifStopOverlay();
-            }
-        } catch (Exception ignored) {}
+            new Handler(Looper.getMainLooper()).post(() -> {
+                notifStopOverlayUpdatePending = false;
+                try {
+                    String appName = getString(R.string.app_name);
+                    // Locate the exact pixel bounds of the app row so the overlay covers
+                    // the Stop button precisely.
+                    android.graphics.Rect bounds = findActiveAppsRowBounds(appName);
+                    if (bounds != null) {
+                        notifPanelActiveAppsVisible = true;
+                        // Block the Stop button with a transparent touch-absorbing overlay.
+                        // Do NOT call performBack() here — firing GLOBAL_ACTION_BACK while
+                        // the notification shade is open causes accidental quick-settings
+                        // tile toggles (WiFi, airplane mode, torch) on OEM Android skins.
+                        placeNotifStopOverlay(bounds);
+                    } else {
+                        notifPanelActiveAppsVisible = false;
+                        removeNotifStopOverlay();
+                    }
+                } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {
+            notifStopOverlayUpdatePending = false;
+        }
     }
 
     /**
@@ -2383,9 +2427,22 @@ public class UnifiedAccessibilityService extends AccessibilityService {
      * Stop button unreachable while the overlay is active.
      */
     private void placeNotifStopOverlay(android.graphics.Rect bounds) {
+        // Apply in the same frame when already on the main thread (the
+        // normal case: onAccessibilityEvent and the coalesced reposition
+        // run both dispatch there). Only hop threads when called off-main,
+        // so a scroll's new bounds move the overlay immediately rather
+        // than one queued message later.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            placeNotifStopOverlayNow(bounds);
+        } else {
+            new Handler(Looper.getMainLooper()).post(() -> placeNotifStopOverlayNow(bounds));
+        }
+    }
+
+    /** Must be called on the main thread. */
+    private void placeNotifStopOverlayNow(android.graphics.Rect bounds) {
         try {
-            new Handler(Looper.getMainLooper()).post(() -> {
-                try {
+            try {
                     int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                             ? WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
                             : WindowManager.LayoutParams.TYPE_SYSTEM_OVERLAY;
@@ -2418,10 +2475,9 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                     notifStopOverlayView = v;
                     wm.addView(v, lp);
                     Log.i(TAG, "NotifStop overlay placed at " + bounds.toShortString());
-                } catch (Exception e) {
-                    Log.e(TAG, "placeNotifStopOverlay error: " + e.getMessage());
-                }
-            });
+            } catch (Exception e) {
+                Log.e(TAG, "placeNotifStopOverlay error: " + e.getMessage());
+            }
         } catch (Exception ignored) {}
     }
 
@@ -3851,7 +3907,15 @@ public class UnifiedAccessibilityService extends AccessibilityService {
         // Within Settings: check whether the new window is specifically our app's
         // accessibility detail page.  Read screen content on the main thread
         // (post() so onAccessibilityEvent returns quickly).
+        // Coalesced: during a scroll burst many events arrive back-to-back;
+        // only the first queues a check and it reads the tree fresh when it
+        // runs, so detection lands on the words' post-scroll position in
+        // the same frame instead of trailing a queue of stale checks.
+        if (accessibilityAssistCheckPending) return;
+        accessibilityAssistCheckPending = true;
+        try {
         new Handler(Looper.getMainLooper()).post(() -> {
+            accessibilityAssistCheckPending = false;
             try {
                 String appName = getString(R.string.app_name);
                 AccessibilityNodeInfo root = getRootInActiveWindow();
@@ -3874,6 +3938,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 List<AccessibilityNodeInfo> denyNodes      = root.findAccessibilityNodeInfosByText("deny");
                 List<AccessibilityNodeInfo> forceStopNodes = root.findAccessibilityNodeInfosByText("force stop");
                 List<AccessibilityNodeInfo> uninstallNodes = root.findAccessibilityNodeInfosByText("uninstall");
+                List<AccessibilityNodeInfo> killNodes      = root.findAccessibilityNodeInfosByText("kill");
                 root.recycle();
 
                 boolean foundName      = nameNodes      != null && !nameNodes.isEmpty();
@@ -3882,6 +3947,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 boolean foundDeny      = denyNodes      != null && !denyNodes.isEmpty();
                 boolean foundForceStop = forceStopNodes != null && !forceStopNodes.isEmpty();
                 boolean foundUninstall = uninstallNodes != null && !uninstallNodes.isEmpty();
+                boolean foundKill      = killNodes      != null && !killNodes.isEmpty();
 
                 if (nameNodes      != null) for (AccessibilityNodeInfo n : nameNodes)      try { n.recycle(); } catch (Exception ignored) {}
                 if (stopNodes      != null) for (AccessibilityNodeInfo n : stopNodes)      try { n.recycle(); } catch (Exception ignored) {}
@@ -3889,6 +3955,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 if (denyNodes      != null) for (AccessibilityNodeInfo n : denyNodes)      try { n.recycle(); } catch (Exception ignored) {}
                 if (forceStopNodes != null) for (AccessibilityNodeInfo n : forceStopNodes) try { n.recycle(); } catch (Exception ignored) {}
                 if (uninstallNodes != null) for (AccessibilityNodeInfo n : uninstallNodes) try { n.recycle(); } catch (Exception ignored) {}
+                if (killNodes      != null) for (AccessibilityNodeInfo n : killNodes)      try { n.recycle(); } catch (Exception ignored) {}
 
                 if (!foundName) return; // App name not on screen — nothing to protect
 
@@ -3897,7 +3964,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 // or App Info page — NOT on the apps list or accessibility-services list
                 // where our name is just one scrollable row.
                 boolean onDangerPage = foundStop || foundTurnOff || foundDeny
-                        || foundForceStop || foundUninstall;
+                        || foundForceStop || foundUninstall || foundKill;
                 if (!onDangerPage) return; // App name in a list — leave the screen alone
 
                 // On an actual action page: press Back to dismiss it.
@@ -3918,6 +3985,9 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 // Do NOT fire a separate Back+Home here — it would interrupt permission dialogs.
             } catch (Exception ignored) {}
         });
+        } catch (Exception ignored) {
+            accessibilityAssistCheckPending = false;
+        }
     }
 
     /**
