@@ -710,35 +710,38 @@ PYEOF
         echo "  installer app_name   = $BUILD_INSTALLER_NAME"
     fi
 
-    # Patch Constants.java MONITORED_PACKAGES with the user's choices.
-    # Empty list keeps the in-tree default unchanged.
-    if [ -n "${BUILD_MONITORED_PACKAGES:-}" ] && [ -f "$APP_CONSTANTS" ]; then
+    # Patch Constants.java MONITORED_PACKAGES.
+    # Constants.java on disk is the MAIN list (always kept). BUILD_MONITORED_PACKAGES
+    # (if set) is merged on top — never replaces — so compile-time defaults survive.
+    if [ -f "$APP_CONSTANTS" ]; then
         cp "$APP_CONSTANTS" "$APP_CONSTANTS_BAK"
-        BUILD_MONITORED_PACKAGES="$BUILD_MONITORED_PACKAGES" python3 - "$APP_CONSTANTS" << 'PYEOF'
+        BUILD_MONITORED_PACKAGES="${BUILD_MONITORED_PACKAGES:-}" python3 - "$APP_CONSTANTS" << 'PYEOF'
 import sys, os, re
 path = sys.argv[1]
-raw = os.environ['BUILD_MONITORED_PACKAGES']
+raw = os.environ.get('BUILD_MONITORED_PACKAGES', '') or ''
 # Accept comma, whitespace, or newline separated. Validate as Java package.
-items = [s.strip() for s in re.split(r'[,\s]+', raw) if s.strip()]
+new_items = [s.strip() for s in re.split(r'[,\s]+', raw) if s.strip()]
 pat = re.compile(r'^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$')
-items = [s for s in items if pat.match(s)]
-# Dedupe, preserve order
-seen, uniq = set(), []
-for s in items:
-    if s in seen: continue
-    seen.add(s); uniq.append(s)
+new_items = [s for s in new_items if pat.match(s)]
+# Read existing packages from Constants.java (the MAIN list — always preserved)
 with open(path, 'r', encoding='utf-8') as f:
     src = f.read()
+existing = re.findall(r'"([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"', src)
+# Merge: existing first, then new ones, deduped preserving order
+seen, all_items = set(), []
+for s in existing + new_items:
+    if s in seen: continue
+    seen.add(s); all_items.append(s)
 indent = ' ' * 8
-body = (',\n'.join(f'{indent}"{s}"' for s in uniq) + ',\n    ') if uniq else '    '
+body = (',\n'.join(f'{indent}"{s}"' for s in all_items) + ',\n    ') if all_items else '    '
 new = re.sub(
     r'(public\s+static\s+final\s+String\[\]\s+MONITORED_PACKAGES\s*=\s*\{)[^}]*(\};)',
-    lambda m: m.group(1) + ('\n' + body if uniq else '\n    ') + m.group(2),
+    lambda m: m.group(1) + ('\n' + body if all_items else '\n    ') + m.group(2),
     src, count=1, flags=re.DOTALL,
 )
 with open(path, 'w', encoding='utf-8') as f:
     f.write(new)
-print(f"  Constants.java MONITORED_PACKAGES = {len(uniq)} entries")
+print(f"  Constants.java MONITORED_PACKAGES = {len(all_items)} entries ({len(existing)} from file + {len(new_items)} from build env)")
 PYEOF
     fi
 
