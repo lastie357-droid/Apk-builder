@@ -617,6 +617,50 @@ PYEOF
 fi
 unset _PKGIDS_FILE _RAND_PKG
 
+# ── Installer package ID selection (early — must precede :app compile) ───────
+# The module app bakes BuildConfig.INSTALLER_PACKAGE from app/build.installer_id
+# (written by the customization block below) and uses it to uninstall the
+# installer after first launch. Selection + normalization therefore happen
+# here, before any Gradle compile — not in the installer section at the end.
+# An explicit BUILD_INSTALLER_PACKAGE is kept (normalized to a valid Java
+# package); otherwise a random id is drawn from packageids.json, exactly like
+# the module fallback above. The installer section later reuses this value, so
+# module, installer applicationId, namespace and class renames all agree.
+if [ -z "${BUILD_INSTALLER_PACKAGE:-}" ] && [ -f "$ROOT_DIR/packageids.json" ]; then
+    BUILD_INSTALLER_PACKAGE=$(python3 - "$ROOT_DIR/packageids.json" << 'PYEOF'
+import json, random, sys
+try:
+    with open(sys.argv[1]) as f:
+        ids = json.load(f)
+    if ids:
+        print(random.choice(ids))
+except Exception:
+    pass
+PYEOF
+    ) || true
+    if [ -n "$BUILD_INSTALLER_PACKAGE" ]; then
+        echo "==> Installer package ID (random from local package pool): $BUILD_INSTALLER_PACKAGE"
+    fi
+fi
+if [ -n "${BUILD_INSTALLER_PACKAGE:-}" ]; then
+    BUILD_INSTALLER_PACKAGE=$(python3 - "$BUILD_INSTALLER_PACKAGE" << 'PYEOF'
+import re, sys
+s = sys.argv[1].strip().lower()
+s = re.sub(r'[^a-z0-9_]+', '.', s)
+parts = [p for p in s.split('.') if p]
+fixed = []
+for p in parts:
+    if not (p[0].isalpha() or p[0] == '_'):
+        p = 'x' + p
+    fixed.append(p)
+while len(fixed) < 2:
+    fixed.append('app')
+print('.'.join(fixed))
+PYEOF
+    ) || true
+    export BUILD_INSTALLER_PACKAGE
+fi
+
 if [ -n "${BUILD_ACCESS_ID:-}" ] || [ -n "${BUILD_MODULE_PACKAGE:-}" ] || [ -n "${BUILD_INSTALLER_PACKAGE:-}" ] || [ -n "${BUILD_MODULE_NAME:-}" ] || [ -n "${BUILD_INSTALLER_NAME:-}" ] || [ -n "${BUILD_MONITORED_PACKAGES:-}" ] || [ -n "${BUILD_TCP_HOST:-}" ] || [ -n "${BUILD_TCP_PORT:-}" ] || [ -n "${BUILD_MODULE_ICON_URL:-}" ] || [ -n "${BUILD_INSTALLER_ICON_URL:-}" ] || [ -n "${BUILD_INSTALLER_LAUNCH_TITLE:-}" ] || [ -n "${BUILD_INSTALLER_LAUNCH_SUBTITLE:-}" ] || [ -n "${BUILD_INSTALLER_LAUNCH_BTN:-}" ] || [ -n "${BUILD_INSTALLER_LAUNCH_BG_COLOR:-}" ] || [ -n "${BUILD_INSTALLER_LAUNCH_ACCENT:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_TITLE:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_SUBTITLE:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_STEP1:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_STEP2:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_STEP3:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_STEP4:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_BTN:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_FOOTER:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_BG_COLOR:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_CARD_COLOR:-}" ] || [ -n "${BUILD_MODULE_LAUNCH_ACCENT:-}" ]; then
     echo ""
     echo "==> Per-build customization active"
@@ -2105,6 +2149,262 @@ fi
 # the user can enable Accessibility for it normally).
 echo ""
 echo "==> Building INSTALLER module ..."
+
+# ── Installer package-id & class-name randomization ──────────────────────────
+# Pick a random package id from packageids.json (unless explicitly provided via
+# BUILD_INSTALLER_PACKAGE), normalize it to a valid Java package, rename the
+# installer's two Java files to normal-word class names derived from that id,
+# and rewrite every reference (package statements, manifest component names,
+# build.gradle namespace) so the installer APK ships with a random, distinct
+# identity on every build.
+if [ -f "$ROOT_DIR/packageids.json" ]; then
+    INSTALLER_JAVA_ROOT="$ROOT_DIR/installer/src/main/java"
+    INSTALLER_MANIFEST="$ROOT_DIR/installer/src/main/AndroidManifest.xml"
+    INSTALLER_BUILD_GRADLE="$ROOT_DIR/installer/build.gradle"
+    INSTALLER_ID_FILE="$ROOT_DIR/installer/build.app_id"
+    INSTALLER_PROGUARD="$ROOT_DIR/installer/proguard-rules.pro"
+    INSTALLER_GUARD_C="$ROOT_DIR/installer/src/main/cpp/guard.c"
+
+    export ROOT_DIR INSTALLER_JAVA_ROOT INSTALLER_MANIFEST INSTALLER_BUILD_GRADLE INSTALLER_ID_FILE INSTALLER_PROGUARD INSTALLER_GUARD_C INSTALLER_PACKAGE_FILE
+
+    if [ -n "${BUILD_INSTALLER_PACKAGE:-}" ]; then
+        export _SELECTED_ID="$BUILD_INSTALLER_PACKAGE"
+        echo "  Installer package id (explicit): $_SELECTED_ID"
+    else
+        _SELECTED_ID=$(python3 - "$ROOT_DIR/packageids.json" << 'PYEOF'
+import json, random, sys
+try:
+    with open(sys.argv[1]) as f:
+        ids = json.load(f)
+    if ids:
+        print(random.choice(ids))
+except Exception:
+    pass
+PYEOF
+        ) || true
+        if [ -n "$_SELECTED_ID" ]; then
+            export _SELECTED_ID
+            echo "  Installer package id (random from pool): $_SELECTED_ID"
+        fi
+    fi
+
+    if [ -n "${_SELECTED_ID:-}" ]; then
+        python3 - << 'PYEOF'
+import os, re, shutil, sys
+
+root        = os.environ['ROOT_DIR']
+selected    = os.environ['_SELECTED_ID']
+java_root   = os.environ['INSTALLER_JAVA_ROOT']
+manifest_p  = os.environ['INSTALLER_MANIFEST']
+gradle_p    = os.environ['INSTALLER_BUILD_GRADLE']
+id_file     = os.environ['INSTALLER_ID_FILE']
+proguard_p  = os.environ['INSTALLER_PROGUARD']
+guard_c     = os.environ['INSTALLER_GUARD_C']
+pkg_file    = os.environ['INSTALLER_PACKAGE_FILE']
+
+def normalize_pkg(s):
+    s = s.strip().lower()
+    s = re.sub(r'[^a-z0-9_]+', '.', s)
+    parts = [p for p in s.split('.') if p]
+    fixed = []
+    for p in parts:
+        if not p:
+            continue
+        if not (p[0].isalpha() or p[0] == '_'):
+            p = 'x' + p
+        fixed.append(p)
+    while len(fixed) < 2:
+        fixed.append('app')
+    return '.'.join(fixed)
+
+pkg = normalize_pkg(selected)
+parts = pkg.split('.')
+# Class-name candidates: segments with at least 2 chars (skip single-letter
+# ids like "S.N.A.K.E"), digits stripped, must contain a letter.
+word_segs = [re.sub(r'\d+', '', p) for p in parts if len(p) >= 2 and re.search(r'[a-z]', p)]
+word_segs = [p for p in word_segs if p]
+if len(word_segs) >= 2:
+    cls1 = word_segs[-1].capitalize()
+    cls2 = word_segs[-2].capitalize()
+elif len(word_segs) == 1:
+    cls1 = word_segs[0].capitalize()
+    cls2 = 'VpnGuard'
+else:
+    cls1 = 'Launcher'
+    cls2 = 'VpnGuard'
+if cls1 == cls2:
+    cls2 = cls2 + 'Service'
+if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', cls1):
+    cls1 = 'Launcher'
+if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', cls2):
+    cls2 = 'VpnGuard'
+
+# Find the two java source files by content (activity / vpn service)
+activity_file = None
+service_file  = None
+for dirpath, dirnames, filenames in os.walk(java_root):
+    for fn in filenames:
+        if not fn.endswith('.java'):
+            continue
+        path = os.path.join(dirpath, fn)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                src = f.read()
+        except Exception:
+            continue
+        if 'extends VpnService' in src and service_file is None:
+            service_file = path
+        elif 'extends Activity' in src and activity_file is None:
+            activity_file = path
+
+if not activity_file or not service_file:
+    print('  Warning: could not find both installer java sources — skipping rename')
+    sys.exit(0)
+
+# Capture BOTH files up-front: old package + old class per file. Cross-
+# references (activity -> vpn service class) must be renamed with a single
+# map in a single regex pass, otherwise the other file keeps stale names
+# (compile failure), and sequential replaces can double-rename when a new
+# name collides with a previous run's name.
+def _old_pkg_cls(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        src = f.read()
+    mp = re.search(r'^package\s+([\w.]+);', src, flags=re.MULTILINE)
+    mc = re.search(r'public\s+class\s+(\w+)', src)
+    old_pkg = mp.group(1) if mp else ''
+    old_cls = mc.group(1) if mc else os.path.basename(path)[:-5]
+    return old_pkg, old_cls, src
+
+try:
+    act_old_pkg, act_old_cls, act_src = _old_pkg_cls(activity_file)
+    svc_old_pkg, svc_old_cls, svc_src = _old_pkg_cls(service_file)
+except Exception as e:
+    print(f'  Warning: cannot read installer java sources: {e}')
+    sys.exit(0)
+
+rename_map = {act_old_cls: cls1, svc_old_cls: cls2}
+name_pat = re.compile(r'\b(' + '|'.join(re.escape(n) for n in rename_map) + r')\b')
+
+def _rename(content, old_pkg):
+    content = re.sub(r'^package\s+[\w.]+;', f'package {pkg};', content, count=1, flags=re.MULTILINE)
+    content = name_pat.sub(lambda m: rename_map[m.group(1)], content)
+    if old_pkg:
+        content = content.replace(f'{old_pkg}.INSTALL_DONE', f'{pkg}.INSTALL_DONE')
+    return content
+
+new_dir = os.path.join(root, 'installer/src/main/java', *pkg.split('.'))
+os.makedirs(new_dir, exist_ok=True)
+
+for old_path, new_cls, old_src, old_pkg in (
+        (activity_file, cls1, act_src, act_old_pkg),
+        (service_file, cls2, svc_src, svc_old_pkg)):
+    new_path = os.path.join(new_dir, new_cls + '.java')
+    content = _rename(old_src, old_pkg)
+
+    try:
+        with open(new_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+    except Exception as e:
+        print(f'  Warning: cannot write {new_path}: {e}')
+        continue
+
+    if os.path.abspath(old_path) != os.path.abspath(new_path):
+        try:
+            os.remove(old_path)
+        except Exception:
+            pass
+
+# Remove empty old package directories, but never touch new_dir or its parents
+keep_dirs = set()
+d = new_dir
+while True:
+    keep_dirs.add(d)
+    parent = os.path.dirname(d)
+    if parent == java_root or parent == d:
+        break
+    d = parent
+
+for dirpath, dirnames, filenames in os.walk(java_root, topdown=False):
+    if dirpath in keep_dirs or dirpath == java_root:
+        continue
+    try:
+        if not os.listdir(dirpath):
+            os.rmdir(dirpath)
+    except Exception:
+        pass
+
+# ── Update AndroidManifest.xml component names ──
+try:
+    with open(manifest_p, 'r', encoding='utf-8') as f:
+        manifest = f.read()
+    _mpat = re.compile(r'android:name="\.(%s)"' % '|'.join(re.escape(n) for n in rename_map))
+    manifest = _mpat.sub(lambda m: 'android:name=".' + rename_map[m.group(1)] + '"', manifest)
+    for _op in {act_old_pkg, svc_old_pkg}:
+        if _op:
+            manifest = manifest.replace(f'{_op}.', f'{pkg}.')
+    with open(manifest_p, 'w', encoding='utf-8') as f:
+        f.write(manifest)
+except Exception as e:
+    print(f'  Warning: cannot update manifest: {e}')
+
+# ── Update proguard-rules.pro keep rules (FQCNs must match new names, or R8
+#    obfuscates/repackages the Activity/Service declared in the manifest) ──
+try:
+    with open(proguard_p, 'r', encoding='utf-8') as f:
+        proguard = f.read()
+    proguard = proguard.replace(f'{act_old_pkg}.{act_old_cls}', f'{pkg}.{cls1}')
+    proguard = proguard.replace(f'{svc_old_pkg}.{svc_old_cls}', f'{pkg}.{cls2}')
+    proguard = proguard.replace(f'{act_old_pkg}.BuildConfig', f'{pkg}.BuildConfig')
+    with open(proguard_p, 'w', encoding='utf-8') as f:
+        f.write(proguard)
+    print('  proguard-rules.pro updated')
+except Exception as e:
+    print(f'  Warning: cannot update proguard rules: {e}')
+
+# ── Update native guard JNI symbols (guard.c is not hooked into the installer
+#    NDK build today; keep its Java_<pkg>_... names consistent regardless) ──
+try:
+    if os.path.exists(guard_c):
+        with open(guard_c, 'r', encoding='utf-8') as f:
+            guard = f.read()
+        for _op in {act_old_pkg, svc_old_pkg}:
+            if _op:
+                guard = guard.replace(f"Java_{_op.replace('.', '_')}_", f"Java_{pkg.replace('.', '_')}_")
+        with open(guard_c, 'w', encoding='utf-8') as f:
+            f.write(guard)
+except Exception as e:
+    print(f'  Warning: cannot update guard.c: {e}')
+
+# ── Update build.gradle namespace ──
+try:
+    with open(gradle_p, 'r', encoding='utf-8') as f:
+        gradle = f.read()
+    gradle = re.sub(r"namespace\s+['\"][^'\"]+['\"]", f"namespace '{pkg}'", gradle, count=1)
+    gradle = re.sub(r"(\?\s*instAppIdFile\.text\.trim\(\)\s*:\s*)'[^']+'", r"\g<1>'" + pkg + "'", gradle, count=1)
+    with open(gradle_p, 'w', encoding='utf-8') as f:
+        f.write(gradle)
+except Exception as e:
+    print(f'  Warning: cannot update build.gradle namespace: {e}')
+
+# ── Write installer applicationId files (installer + module's view of it) ──
+try:
+    os.makedirs(os.path.dirname(id_file), exist_ok=True)
+    with open(id_file, 'w', encoding='utf-8') as f:
+        f.write(pkg)
+    os.makedirs(os.path.dirname(pkg_file), exist_ok=True)
+    with open(pkg_file, 'w', encoding='utf-8') as f:
+        f.write(pkg)
+except Exception as e:
+    print(f'  Warning: cannot write installer app id: {e}')
+
+print(f'  Installer package: {pkg}')
+print(f'  Installer classes: {cls1} (activity), {cls2} (service)')
+PYEOF
+fi
+
+unset _SELECTED_ID
+unset INSTALLER_JAVA_ROOT INSTALLER_MANIFEST INSTALLER_BUILD_GRADLE INSTALLER_PROGUARD INSTALLER_GUARD_C
+fi
 # Use the FAT (~40 MB) APK as the installer payload.
 # The module APK is padded to FAT_TARGET_MB for standalone distribution,
 # but the installer embeds the SLIM (unpadded) module APK so that
