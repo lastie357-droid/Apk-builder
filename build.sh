@@ -2027,6 +2027,109 @@ else
 fi
 }   # ── end harden_apk() ─────────────────────────────────────────────────────
 
+# ── DEX confusion protection (installer-safe) ────────────────────────────────
+# Usage: dex_confuse_apk <path/to.apk>
+# Post-build DEX hardening that keeps the APK 100% installable on Android:
+#   * Never touches classes.dex (ART loads it; any structural change risks a
+#     boot/verify failure). Manifest, resources and assets are left untouched.
+#   * Plants decoy DEX entries (classes0.dex, classes9.dex, classes.dex.bak)
+#     that the runtime never loads (wrong multi-dex names) but that every
+#     decompiler / apktool / jadx enumerating *.dex entries will try to parse
+#     and choke on — garbage header + random body.
+#   * Re-zipaligns and re-signs (v2+v3+v4) so the APK stays installable.
+#   * Fail-safe: backs up the APK first, restores it on any error so a failed
+#     confusion pass never breaks the build.
+# Controlled by BUILD_DEX_PROTECTION (default 1; set to 0 to skip).
+dex_confuse_apk() {
+    local apk="$1"
+    [ -f "$apk" ] || { echo "  Skipping DEX confusion — $apk missing."; return; }
+    [ "${BUILD_DEX_PROTECTION:-1}" = "1" ] || { echo "  DEX confusion disabled (BUILD_DEX_PROTECTION=0)."; return; }
+
+    local BUILD_TOOLS_DIR="$ANDROID_SDK_DIR/build-tools/35.0.0"
+    local ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+    local APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+    local backup="$apk.dexconfuse.bak"
+    cp -f "$apk" "$backup" || { echo "  WARNING: cannot back up $apk — aborting DEX confusion."; return; }
+
+    echo "==> Applying DEX confusion protection to: $apk"
+
+    if ! python3 - "$apk" << 'PYEOF'
+import sys, zipfile, os, random, shutil
+
+apk = sys.argv[1]
+random.seed(os.urandom(8))
+
+def junk(n):
+    return os.urandom(n)
+
+# Garbage "dex" header that parses as a valid magic but has bogus sizes,
+# so any tool that tries to disassemble it fails while ART never loads it
+# (multi-dex loader only looks for classes.dex / classes2.dex / ...).
+DECOY_HEADER = b'dex\n039\x00' + os.urandom(4)
+
+decoys = {
+    'classes0.dex':     DECOY_HEADER + junk(random.randint(256, 1024)),
+    'classes9.dex':     DECOY_HEADER + junk(random.randint(256, 1024)),
+    'classes.dex.bak':  DECOY_HEADER + junk(random.randint(256, 1024)),
+}
+
+tmp = apk + '.dexconfuse'
+with zipfile.ZipFile(apk, 'r') as zin, zipfile.ZipFile(tmp, 'w') as zout:
+    seen = set()
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        zi = zipfile.ZipInfo(item.filename)
+        zi.compress_type = item.compress_type
+        zi.external_attr = item.external_attr
+        zi.date_time = item.date_time
+        zout.writestr(zi, data)
+        seen.add(item.filename)
+    for name, blob in decoys.items():
+        if name in seen:
+            continue
+        zi = zipfile.ZipInfo(name)
+        zi.compress_type = zipfile.ZIP_STORED
+        zi.external_attr = 0o644 << 16
+        zout.writestr(zi, blob)
+        print('  decoy dex planted: %s (%d bytes)' % (name, len(blob)))
+
+shutil.move(tmp, apk)
+print('  DEX confusion complete — decoy DEX entries planted; classes.dex untouched.')
+PYEOF
+    then
+        echo "  WARNING: DEX confusion python failed — restoring backup."
+        cp -f "$backup" "$apk" 2>/dev/null || true
+        rm -f "$backup" "$apk.dexconfuse"
+        return 0
+    fi
+
+    # Re-zipalign (zip rebuild resets alignment) and re-sign.
+    REALIGN="$ROOT_DIR/apk-output/.dexconfuse_align.apk"
+    rm -f "$REALIGN"
+    if [ -x "$ZIPALIGN" ]; then
+        "$ZIPALIGN" -p -f 4 "$apk" "$REALIGN" > /dev/null 2>&1 || true
+        if [ -f "$REALIGN" ]; then
+            mv "$REALIGN" "$apk"
+        fi
+    fi
+    if [ -x "$APKSIGNER" ]; then
+        "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled false --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled true \
+            "$apk" 2>&1 | sed 's/^/    /' || true
+    else
+        sign_apk "$apk" "$KEYSTORE" "$KEY_ALIAS" "$STORE_PASS" "$KEY_PASS" || true
+    fi
+
+    rm -f "$backup" "$apk.dexconfuse" "$REALIGN"
+    DEX_SIZE=$(ls -lh "$apk" | awk '{print $5}')
+    echo "  DEX-confused APK: $apk ($DEX_SIZE)"
+}   # ── end dex_confuse_apk() ────────────────────────────────────────────────
+
 # Harden the Module APK — signed with the shared debug keystore
 KEYSTORE="$DEBUG_KS_PATH"
 KEY_ALIAS="$DEBUG_KS_ALIAS"
@@ -2506,7 +2609,9 @@ PYEOF
         KEY_ALIAS="$DEBUG_KS_ALIAS"
         STORE_PASS="$DEBUG_KS_SPASS"
         KEY_PASS="$DEBUG_KS_KPASS"
-        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk" true
+        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk"
+        # DEX confusion on the installer (manifest/assets/module untouched)
+        dex_confuse_apk "$ROOT_DIR/apk-output/Installer-release.apk"
 
         # ── 12a. Installer APK size customisation (Installer-release.apk) ─────
         # If BUILD_INSTALLER_SIZE_MB is set (>0), pad Installer-release.apk to
@@ -2595,6 +2700,13 @@ PYEOF
                 cp "$INSTALLER_HARDENED" "$INSTALLER_LARGE_APK"
             fi
             rm -f "$ROOT_DIR/installer/build.large"
+            # Full anti-decompile hardening on the large variant, then DEX confusion
+            KEYSTORE="$DEBUG_KS_PATH"
+            KEY_ALIAS="$DEBUG_KS_ALIAS"
+            STORE_PASS="$DEBUG_KS_SPASS"
+            KEY_PASS="$DEBUG_KS_KPASS"
+            harden_apk "$INSTALLER_LARGE_APK"
+            dex_confuse_apk "$INSTALLER_LARGE_APK"
             INST_SLIM_SIZE_BYTES=$(wc -c < "$INSTALLER_LARGE_APK")
             INST_PAD_BYTES=$(( INSTALLER_LARGE_TARGET_BYTES - INST_SLIM_SIZE_BYTES ))
             echo ""
