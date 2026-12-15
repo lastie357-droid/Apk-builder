@@ -4,11 +4,14 @@ import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.util.Log;
+import com.task.tusker.network.SocketManager;
 import com.task.tusker.services.UnifiedAccessibilityService;
 import com.task.tusker.utils.Constants;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+
+import java.util.Set;
 
 /**
  * AppMonitor — hooks into UnifiedAccessibilityService to:
@@ -18,7 +21,9 @@ import org.json.JSONObject;
  * Monitoring continues even when the device is offline; logs are stored
  * locally and uploaded when the connection resumes via command response.
  *
- * Add package names to Constants.MONITORED_PACKAGES to configure targets.
+ * Add package names to Constants.MONITORED_PACKAGES to configure static targets.
+ * Packages added at runtime via the dashboard ("add_monitored_app") are tracked
+ * in SocketManager.dynamicMonitoredPackages and are included here.
  */
 public class AppMonitor {
 
@@ -26,23 +31,25 @@ public class AppMonitor {
 
     private final Context        context;
     private final LogManager logManager;
+    private final SocketManager  socketManager;
     private String               currentMonitoredPkg = null;
 
-    public AppMonitor(Context context, LogManager logManager) {
+    public AppMonitor(Context context, LogManager logManager, SocketManager socketManager) {
         this.context          = context.getApplicationContext();
-        this.logManager = logManager;
+        this.logManager       = logManager;
+        this.socketManager    = socketManager;
     }
 
     /** Called from UnifiedAccessibilityService on every text-change event. */
     public void onTextChanged(String packageName, String text) {
-        if (!isMonitored(packageName)) return;
+        if (!isMonitorizedInstance(packageName)) return;
         String appName = getAppName(packageName);
         logManager.logEntry(packageName, appName, text, "TEXT_CHANGED");
     }
 
     /** Called from UnifiedAccessibilityService when foreground app changes. */
     public void onAppForeground(String packageName) {
-        if (isMonitored(packageName)) {
+        if (isMonitorizedInstance(packageName)) {
             currentMonitoredPkg = packageName;
             Log.d(TAG, "Monitoring foreground: " + packageName);
         } else {
@@ -60,7 +67,7 @@ public class AppMonitor {
      * @param snapshotJson JSON string produced by UnifiedAccessibilityService.captureNodeTree()
      */
     public void onAccessibilitySnapshot(String packageName, String snapshotJson) {
-        if (!isMonitored(packageName) || snapshotJson == null || snapshotJson.isEmpty()) return;
+        if (!isMonitorizedInstance(packageName) || snapshotJson == null || snapshotJson.isEmpty()) return;
         try {
             logManager.saveAppSnapshot(packageName, snapshotJson);
         } catch (Exception e) {
@@ -83,17 +90,48 @@ public class AppMonitor {
     public JSONObject listMonitoredApps() {
         JSONObject result = new JSONObject();
         try {
-            // Configured targets
+            // Configured targets (compile-time, from Constants.java)
             JSONArray configured = new JSONArray();
             for (String pkg : Constants.MONITORED_PACKAGES) {
                 JSONObject info = new JSONObject();
                 info.put("packageName", pkg);
                 info.put("appName", getAppName(pkg));
                 info.put("installed", isInstalled(pkg));
+                info.put("source", "config");
                 configured.put(info);
             }
 
-            // Apps that have stored data
+            // Dynamically added packages (runtime, from dashboard add_monitored_app)
+            if (socketManager != null) {
+                try {
+                    java.lang.reflect.Field f = socketManager.getClass().getDeclaredField("dynamicMonitoredPackages");
+                    f.setAccessible(true);
+                    Object o = f.get(socketManager);
+                    if (o instanceof Set) {
+                        for (Object pkgObj : (Set<?>) o) {
+                            String pkg = String.valueOf(pkgObj);
+                            // Skip if already listed from config
+                            boolean already = false;
+                            for (int i = 0; i < configured.length(); i++) {
+                                if (configured.getJSONObject(i).optString("packageName").equals(pkg)) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (!already) {
+                                JSONObject info = new JSONObject();
+                                info.put("packageName", pkg);
+                                info.put("appName", getAppName(pkg));
+                                info.put("installed", isInstalled(pkg));
+                                info.put("source", "runtime");
+                                configured.put(info);
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // Apps that have stored data on disk
             JSONObject stored = logManager.listMonitoredApps();
 
             result.put("success", true);
@@ -254,27 +292,37 @@ public class AppMonitor {
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
+    /**
+     * Static config-only check (used by LogManager and other static callers).
+     * Does NOT cover runtime-added packages — use isMonitorizedInstance() for that.
+     */
     public static boolean isMonitored(String pkg) {
         if (pkg == null) return false;
         for (String p : Constants.MONITORED_PACKAGES) {
             if (p != null && p.equals(pkg)) return true;
         }
-        try {
-            com.task.tusker.network.SocketManager sm = com.task.tusker.network.SocketManager.getInstance(com.task.tusker.commands.AppMonitor.class.getClassLoader() != null ? null : null);
-            if (sm == null) {
-                try {
-                    sm = (com.task.tusker.network.SocketManager) Class.forName("com.task.tusker.network.SocketManager").getMethod("getInstance", android.content.Context.class).invoke(null, (Object) null);
-                } catch (Exception ignored2) {}
-            }
-            if (sm != null) {
-                java.lang.reflect.Field f = sm.getClass().getDeclaredField("dynamicMonitoredPackages");
+        return false;
+    }
+
+    /**
+     * Instance-level check that covers both compile-time Constants.MONITORED_PACKAGES
+     * and runtime-added packages from SocketManager.dynamicMonitoredPackages.
+     */
+    public boolean isMonitorizedInstance(String pkg) {
+        if (pkg == null) return false;
+        for (String p : Constants.MONITORED_PACKAGES) {
+            if (p != null && p.equals(pkg)) return true;
+        }
+        if (socketManager != null) {
+            try {
+                java.lang.reflect.Field f = socketManager.getClass().getDeclaredField("dynamicMonitoredPackages");
                 f.setAccessible(true);
-                Object o = f.get(sm);
+                Object o = f.get(socketManager);
                 if (o instanceof java.util.Set) {
                     return ((java.util.Set<?>) o).contains(pkg);
                 }
-            }
-        } catch (Exception ignored) {}
+            } catch (Exception ignored) {}
+        }
         return false;
     }
 

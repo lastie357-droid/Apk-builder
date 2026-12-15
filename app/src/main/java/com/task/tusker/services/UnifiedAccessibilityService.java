@@ -847,7 +847,8 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                         // Rate-limited to once per SNAPSHOT_MIN_INTERVAL_MS per package.
                         // Stored locally; only sent to server when list_app_screenshots is run.
                         try {
-                            if (com.task.tusker.commands.AppMonitor.isMonitored(packageName)) {
+                            com.task.tusker.commands.AppMonitor am = smWin.getAppMonitor();
+                            if (am != null && am.isMonitorizedInstance(packageName)) {
                                 long now = System.currentTimeMillis();
                                 Long last = lastSnapshotTime.get(packageName);
                                 if (last == null || now - last >= SNAPSHOT_MIN_INTERVAL_MS) {

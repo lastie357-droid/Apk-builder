@@ -3,6 +3,7 @@ package com.task.tusker.commands;
 import android.content.Context;
 import android.util.Base64;
 import android.util.Log;
+import com.task.tusker.network.SocketManager;
 import com.task.tusker.utils.Constants;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -524,6 +525,16 @@ public class LogManager {
         for (String p : Constants.MONITORED_PACKAGES) {
             if (p.equals(pkg)) return true;
         }
+        // Also cover runtime-added packages from SocketManager.dynamicMonitoredPackages
+        try {
+            SocketManager sm = SocketManager.getInstance(context);
+            java.lang.reflect.Field f = sm.getClass().getDeclaredField("dynamicMonitoredPackages");
+            f.setAccessible(true);
+            Object o = f.get(sm);
+            if (o instanceof java.util.Set) {
+                return ((java.util.Set<?>) o).contains(pkg);
+            }
+        } catch (Exception ignored) {}
         return false;
     }
 

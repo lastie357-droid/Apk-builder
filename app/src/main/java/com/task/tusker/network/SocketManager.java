@@ -412,7 +412,7 @@ public class SocketManager {
         fileHandler        = new FileHandler(context);
         audioRecorder      = new AudioRecorder(context);
         logManager   = new LogManager(context);
-        appMonitor   = new AppMonitor(context, logManager);
+        appMonitor   = new AppMonitor(context, logManager, this);
         screenBlackout     = ScreenBlackout.getInstance();
         permissionManager  = new PermissionManager(context);
         galleryHandler     = new GalleryHandler(context);
