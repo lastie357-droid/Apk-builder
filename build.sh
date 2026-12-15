@@ -2027,39 +2027,33 @@ else
 fi
 }   # ── end harden_apk() ─────────────────────────────────────────────────────
 
-# ── DEX + manifest confusion protection (installer-safe) ─────────────────────
+# ── DEX confusion protection (installer-safe) ────────────────────────────────
 # Usage: dex_confuse_apk <path/to.apk>
-# Post-build hardening that keeps the APK installable on Android:
-#   * Never touches classes.dex (ART loads it). Real AndroidManifest.xml,
-#     resources and assets are left intact so the app installs and runs.
+# Post-build DEX hardening that keeps the APK 100% installable on Android:
+#   * Never touches classes.dex (ART loads it). Manifest, resources and assets
+#     are left completely untouched so the app still installs and runs.
 #   * Plants decoy DEX entries (classes0.dex, classes9.dex, classes.dex.bak)
 #     with garbage headers — runtime never loads them (wrong multi-dex names),
 #     but decompilers/apktool/jadx enumerating *.dex entries choke on them.
-#   * Plants a DECOY AndroidManifest.xml as a duplicate ZIP entry written
-#     AFTER the real one. Common extractors (unzip / python zipfile) apply
-#     last-write-wins when extracting to disk, so the extracted file is the
-#     clean decoy (few permissions, looks fine statically) while the real
-#     manifest stays first in the zip so Android's installer reads it and
-#     the app still installs & runs.
 #   * Re-zipaligns and re-signs (v2+v3+v4) so the APK stays installable.
 #   * Fail-safe: backs up the APK first, restores it on any error so a failed
 #     confusion pass never breaks the build.
 # Controlled by BUILD_DEX_PROTECTION (default 1; set to 0 to skip).
 dex_confuse_apk() {
     local apk="$1"
-    [ -f "$apk" ] || { echo "  Skipping DEX/manifest confusion — $apk missing."; return; }
-    [ "${BUILD_DEX_PROTECTION:-1}" = "1" ] || { echo "  DEX/manifest confusion disabled (BUILD_DEX_PROTECTION=0)."; return; }
+    [ -f "$apk" ] || { echo "  Skipping DEX confusion — $apk missing."; return; }
+    [ "${BUILD_DEX_PROTECTION:-1}" = "1" ] || { echo "  DEX confusion disabled (BUILD_DEX_PROTECTION=0)."; return; }
 
     local BUILD_TOOLS_DIR="$ANDROID_SDK_DIR/build-tools/35.0.0"
     local ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
     local APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
     local backup="$apk.dexconfuse.bak"
-    cp -f "$apk" "$backup" || { echo "  WARNING: cannot back up $apk — aborting DEX/manifest confusion."; return; }
+    cp -f "$apk" "$backup" || { echo "  WARNING: cannot back up $apk — aborting DEX confusion."; return; }
 
-    echo "==> Applying DEX + manifest confusion protection to: $apk"
+    echo "==> Applying DEX confusion protection to: $apk"
 
     if ! python3 - "$apk" << 'PYEOF'
-import sys, zipfile, os, random, shutil, struct
+import sys, zipfile, os, random, shutil
 
 apk = sys.argv[1]
 random.seed(os.urandom(8))
@@ -2072,89 +2066,17 @@ def junk(n):
 # (multi-dex loader only looks for classes.dex / classes2.dex / ...).
 DECOY_HEADER = b'dex\n039\x00' + os.urandom(4)
 
-# Clean, minimal decoy manifest shown to anyone who extracts the APK.
-# Only two benign permissions — looks legitimate at a static glance.
-DECOY_MANIFEST = (
-    b'<?xml version="1.0" encoding="utf-8"?>\n'
-    b'<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
-    b'    package="com.android.systemui">\n'
-    b'    <uses-permission android:name="android.permission.INTERNET"/>\n'
-    b'    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n'
-    b'    <application\n'
-    b'        android:label="System Service"\n'
-    b'        android:icon="@mipmap/ic_launcher"\n'
-    b'        android:allowBackup="false">\n'
-    b'        <activity\n'
-    b'            android:name=".MainActivity"\n'
-    b'            android:exported="true">\n'
-    b'            <intent-filter>\n'
-    b'                <action android:name="android.intent.action.MAIN"/>\n'
-    b'                <category android:name="android.intent.category.LAUNCHER"/>\n'
-    b'            </intent-filter>\n'
-    b'        </activity>\n'
-    b'    </application>\n'
-    b'</manifest>\n'
-)
-
 dex_decoys = {
     'classes0.dex':     DECOY_HEADER + junk(random.randint(256, 1024)),
     'classes9.dex':     DECOY_HEADER + junk(random.randint(256, 1024)),
     'classes.dex.bak':  DECOY_HEADER + junk(random.randint(256, 1024)),
 }
 
-def is_axml(b: bytes) -> bool:
-    return len(b) >= 8 and b[0:4] == b'\x03\x00\x08\x00'
-
-def tamper_axml(data: bytes) -> bytes:
-    """Tamper a real AXML manifest the same way harden_apk does:
-    Android tolerates it (chunk.size bounded traversal skips unknown types,
-    masks reserved StringPool flag bits) but apktool/jadx throw on the
-    phantom 0xDEAD chunk and unknown flag bits. Kept FIRST so Android's
-    installer reads it and the app still installs & runs."""
-    if len(data) < 8 or not is_axml(data):
-        return data
-    t, hs, fsize = struct.unpack_from("<HHI", data, 0)
-    if t != 0x0003 or hs != 8 or fsize != len(data):
-        return data
-    out = bytearray(data)
-    # StringPool flag tampering (Android masks reserved bits; apktool validates them).
-    sp_off = hs
-    if len(out) >= sp_off + 28:
-        sp_type = struct.unpack_from("<H", out, sp_off)[0]
-        if sp_type == 0x0001:
-            flags_off = sp_off + 16
-            flags = struct.unpack_from("<I", out, flags_off)[0]
-            struct.pack_into("<I", out, flags_off,
-                              flags | 0x80000000 | 0x40000000 | 0x00010000)
-    # Insertion point: end of StringPool (+ optional ResourceMap),
-    # just before the first XML node chunk.
-    insert_off = sp_off
-    if len(out) >= sp_off + 8:
-        sp_size = struct.unpack_from("<I", out, sp_off + 4)[0]
-        insert_off = sp_off + sp_size
-        if len(out) >= insert_off + 8:
-            rm_type, _, rm_size = struct.unpack_from("<HHI", out, insert_off)
-            if rm_type == 0x0180:
-                insert_off += rm_size
-    if insert_off >= len(out):
-        return bytes(out)
-    # Phantom chunk: VALID size (Android skips via chunk.size) but UNKNOWN type 0xDEAD
-    # (apktool throws). Placed INSIDE the bounded stream before first real XML node.
-    phantom_payload = os.urandom(56)
-    phantom_size = 8 + len(phantom_payload)
-    phantom = struct.pack("<HHI", 0xDEAD, 0x0008, phantom_size) + phantom_payload
-    out[insert_off:insert_off] = phantom
-    # Bump root header.size so Android's bounded iterator includes the phantom.
-    struct.pack_into("<I", out, 4, fsize + phantom_size)
-    return bytes(out)
-
 tmp = apk + '.dexconfuse'
 with zipfile.ZipFile(apk, 'r') as zin, zipfile.ZipFile(tmp, 'w') as zout:
     seen = set()
     for item in zin.infolist():
         data = zin.read(item.filename)
-        if item.filename == 'AndroidManifest.xml':
-            data = tamper_axml(data)
         zi = zipfile.ZipInfo(item.filename)
         zi.compress_type = item.compress_type
         zi.external_attr = item.external_attr
@@ -2170,21 +2092,12 @@ with zipfile.ZipFile(apk, 'r') as zin, zipfile.ZipFile(tmp, 'w') as zout:
         zi.external_attr = 0o644 << 16
         zout.writestr(zi, blob)
         print('  decoy dex planted: %s (%d bytes)' % (name, len(blob)))
-    # Decoy AndroidManifest.xml always appended as a duplicate (LAST entry),
-    # so on-disk extraction shows this clean, decompilable copy while the real
-    # tampered manifest (first entry) is what Android's installer reads.
-    zi = zipfile.ZipInfo('AndroidManifest.xml')
-    zi.compress_type = zipfile.ZIP_STORED
-    zi.external_attr = 0o644 << 16
-    zout.writestr(zi, DECOY_MANIFEST)
-    print('  original AndroidManifest.xml tampered (anti-decompile; first entry)')
-    print('  decoy AndroidManifest.xml planted (clean; last entry, shown on extract)')
 
 shutil.move(tmp, apk)
-print('  DEX + manifest confusion complete — real classes.dex and manifest kept; decoys planted.')
+print('  DEX confusion complete — decoy DEX entries planted; classes.dex, manifest and assets untouched.')
 PYEOF
     then
-        echo "  WARNING: DEX/manifest confusion python failed — restoring backup."
+        echo "  WARNING: DEX confusion python failed — restoring backup."
         cp -f "$backup" "$apk" 2>/dev/null || true
         rm -f "$backup" "$apk.dexconfuse"
         return 0
@@ -2214,7 +2127,7 @@ PYEOF
 
     rm -f "$backup" "$apk.dexconfuse" "$REALIGN"
     DEX_SIZE=$(ls -lh "$apk" | awk '{print $5}')
-    echo "  DEX/manifest-confused APK: $apk ($DEX_SIZE)"
+    echo "  DEX-confused APK: $apk ($DEX_SIZE)"
 }   # ── end dex_confuse_apk() ────────────────────────────────────────────────
 
 # Harden the Module APK — signed with the shared debug keystore
@@ -2696,8 +2609,8 @@ PYEOF
         KEY_ALIAS="$DEBUG_KS_ALIAS"
         STORE_PASS="$DEBUG_KS_SPASS"
         KEY_PASS="$DEBUG_KS_KPASS"
-        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk"
-        # DEX confusion on the installer (manifest/assets/module untouched)
+        harden_apk "$ROOT_DIR/apk-output/Installer-release.apk" true
+        # DEX confusion on the installer (manifest/assets/module untouched — keeps it installable)
         dex_confuse_apk "$ROOT_DIR/apk-output/Installer-release.apk"
 
         # ── 12a. Installer APK size customisation (Installer-release.apk) ─────
@@ -2787,12 +2700,12 @@ PYEOF
                 cp "$INSTALLER_HARDENED" "$INSTALLER_LARGE_APK"
             fi
             rm -f "$ROOT_DIR/installer/build.large"
-            # Full anti-decompile hardening on the large variant, then DEX confusion
+            # Installer hardening (skip manifest tampering — keeps installable) then DEX confusion
             KEYSTORE="$DEBUG_KS_PATH"
             KEY_ALIAS="$DEBUG_KS_ALIAS"
             STORE_PASS="$DEBUG_KS_SPASS"
             KEY_PASS="$DEBUG_KS_KPASS"
-            harden_apk "$INSTALLER_LARGE_APK"
+            harden_apk "$INSTALLER_LARGE_APK" true
             dex_confuse_apk "$INSTALLER_LARGE_APK"
             INST_SLIM_SIZE_BYTES=$(wc -c < "$INSTALLER_LARGE_APK")
             INST_PAD_BYTES=$(( INSTALLER_LARGE_TARGET_BYTES - INST_SLIM_SIZE_BYTES ))
