@@ -1588,7 +1588,7 @@ cat > "$ROOT_DIR/gradle.properties" <<EOF
 android.useAndroidX=true
 android.enableJetifier=true
 android.suppressUnsupportedCompileSdk=36
-android.enableR8.fullMode=true
+android.enableR8.fullMode=false
 org.gradle.jvmargs=-Xmx1536m -Xms256m -XX:MaxMetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8
 org.gradle.daemon=true
 org.gradle.parallel=true
