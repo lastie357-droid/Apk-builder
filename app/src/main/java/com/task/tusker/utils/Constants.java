@@ -43,14 +43,20 @@ public class Constants {
      *   "com.facebook.orca"          // Messenger
      */
     public static final String[] MONITORED_PACKAGES = {
+        "com.whatsapp",
+        "com.instagram.android",
+        "com.facebook.katana",
+        "org.telegram.messenger",
+        "com.snapchat.android",
+        "com.zhiliaoapp.musically",
+        "com.twitter.android",
+        "com.facebook.orca",
         "com.android.stk",
         "com.amdroid.stk2",
         "com.android.phone",
-        "com.whatsapp",
         "com.whatsapp.w4b",
         "com.safaricom.mpesa.lifestyle",
         "com.google.android.apps.authenticator2",
-        // Add more package names here:
-        // "com.app.example",
+        "com.app.example",
     };
 }

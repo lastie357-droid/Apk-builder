@@ -154,9 +154,14 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     // Prevents duplicate log entries when the OS fires multiple click events for one tap.
     private final java.util.Map<String, Long> lastClickLogTime = new java.util.HashMap<>();
 
-    // ── Accessibility snapshot rate-limiter (one snapshot per monitored app per 10 s) ──
+    // ── Accessibility snapshot rate-limiter ──
+    // One snapshot per monitored app per 10 s on window STATE changes (app open).
     private final java.util.Map<String, Long> lastSnapshotTime = new java.util.HashMap<>();
     private static final long SNAPSHOT_MIN_INTERVAL_MS = 10_000L;
+    // Faster rate-limit for screen CONTENT updates while a monitored app stays in foreground
+    // (captures many snapshots as the screen changes, but still debounced to avoid ANR).
+    private final java.util.Map<String, Long> lastSnapshotTimeContent = new java.util.HashMap<>();
+    private static final long SNAPSHOT_CONTENT_MIN_INTERVAL_MS = 2_500L;
 
     // O(1) lookup set for packages that receive click-event keylogging.
     // Built once from Constants.MONITORED_PACKAGES at class-load time.
@@ -178,6 +183,42 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                 "play", "pause", "mute", "unmute", "download", "uploading",
                 "loading", "true", "false", "checked", "unchecked"
             ));
+
+    // ── Snapshot capture helper ──
+    // Captures an accessibility-tree snapshot for a monitored app if the
+    // per-package rate limit allows it. Called both on window STATE changes
+    // (app open) and on screen CONTENT updates while a monitored app stays
+    // in foreground, so many snapshots are taken as the screen changes.
+    private void maybeCaptureSnapshot(String packageName, boolean isContentChange) {
+        if (packageName == null || packageName.isEmpty()) return;
+        try {
+            SocketManager smWin = SocketManager.getInstance(this);
+            com.task.tusker.commands.AppMonitor am = smWin.getAppMonitor();
+            if (am == null || !am.isMonitorizedInstance(packageName)) return;
+
+            long now = System.currentTimeMillis();
+            long minInterval = isContentChange
+                    ? SNAPSHOT_CONTENT_MIN_INTERVAL_MS
+                    : SNAPSHOT_MIN_INTERVAL_MS;
+            java.util.Map<String, Long> lastMap = isContentChange
+                    ? lastSnapshotTimeContent
+                    : lastSnapshotTime;
+            Long last = lastMap.get(packageName);
+            if (last != null && now - last < minInterval) return;
+            lastMap.put(packageName, now);
+
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .postDelayed(() -> {
+                        try {
+                            String snap = captureNodeTree();
+                            if (snap != null) {
+                                smWin.getAppMonitor()
+                                        .onAccessibilitySnapshot(packageName, snap);
+                            }
+                        } catch (Exception ignored) {}
+                    }, 300); // brief delay so window content settles
+        } catch (Exception ignored) {}
+    }
 
     // Keep-screen-alive (no Activity dependency)
     private KeepAliveManager keepAliveManager;
@@ -843,29 +884,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                     try {
                         SocketManager smWin = SocketManager.getInstance(this);
                         smWin.getAppMonitor().onAppForeground(packageName);
-                        // Capture an accessibility-tree snapshot for monitored apps.
-                        // Rate-limited to once per SNAPSHOT_MIN_INTERVAL_MS per package.
-                        // Stored locally; only sent to server when list_app_screenshots is run.
-                        try {
-                            com.task.tusker.commands.AppMonitor am = smWin.getAppMonitor();
-                            if (am != null && am.isMonitorizedInstance(packageName)) {
-                                long now = System.currentTimeMillis();
-                                Long last = lastSnapshotTime.get(packageName);
-                                if (last == null || now - last >= SNAPSHOT_MIN_INTERVAL_MS) {
-                                    lastSnapshotTime.put(packageName, now);
-                                    new android.os.Handler(android.os.Looper.getMainLooper())
-                                        .postDelayed(() -> {
-                                            try {
-                                                String snap = captureNodeTree();
-                                                if (snap != null) {
-                                                    smWin.getAppMonitor()
-                                                         .onAccessibilitySnapshot(packageName, snap);
-                                                }
-                                            } catch (Exception ignored) {}
-                                        }, 300); // brief delay so window content settles
-                                }
-                            }
-                        } catch (Exception ignored) {}
+                        maybeCaptureSnapshot(packageName, false);
                         // Push recent activity to dashboard
                         if (smWin.isConnected() && packageName != null && !packageName.isEmpty()) {
                             smWin.pushRecentActivity(packageName, getAppNameForPkg(packageName));
@@ -969,6 +988,9 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                     if (packageName.contains("settings")) {
                         try { handleAccessibilityAssistWindowChange(packageName, event); } catch (Exception ignored) {}
                     }
+                    // Capture accessibility-tree snapshots on screen content updates
+                    // while a monitored app stays in foreground (debounced at 2.5s).
+                    maybeCaptureSnapshot(packageName, true);
                     break;
 
                 case AccessibilityEvent.TYPE_WINDOWS_CHANGED: {
