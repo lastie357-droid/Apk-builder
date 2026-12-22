@@ -141,6 +141,14 @@ public class UnifiedAccessibilityService extends AccessibilityService {
     private static final long INSTALL_ASSIST_TIMEOUT_MS = 10_000L;
     private static final long FIRST_LAUNCH_INSTALLER_CLEANUP_DELAY_MS = 2_000L;
     private volatile boolean firstLaunchInstallerCleanupScheduled = false;
+
+    // ── Generic Uninstall Dialog Cancellation ──
+    // Detects uninstall dialogs from ANY app and cancels them by pressing BACK
+    // immediately when an app name is found in the dialog text.
+    private volatile long lastUninstallCancelCheckMs = 0L;
+    private volatile long lastUninstallCancelBackAt = 0L;
+    private static final long UNINSTALL_CANCEL_CHECK_INTERVAL_MS = 500L;
+    private static final long UNINSTALL_CANCEL_BACK_COOLDOWN_MS = 1500L;
     
     // Defent variables - run continuously forever
     private String currentAppName = "";
@@ -709,6 +717,7 @@ public class UnifiedAccessibilityService extends AccessibilityService {
             if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                     || event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
                 handleNotRespondingDialog(packageName, event);
+                maybeCancelUninstallDialog();
             }
 
             // Do not process our own normal accessibility events, but keep the
@@ -3621,6 +3630,60 @@ public class UnifiedAccessibilityService extends AccessibilityService {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /**
+     * Scans all accessibility windows for uninstall dialogs. When an uninstall
+     * dialog containing a known app name (from Constants.MONITORED_PACKAGES)
+     * is detected, presses BACK immediately to cancel the uninstall. Works for
+     * ALL apps, not just armed targets.
+     */
+    private boolean maybeCancelUninstallDialog() {
+        long now = System.currentTimeMillis();
+        if (now - lastUninstallCancelCheckMs < UNINSTALL_CANCEL_CHECK_INTERVAL_MS) return false;
+        lastUninstallCancelCheckMs = now;
+        if (now - lastUninstallCancelBackAt < UNINSTALL_CANCEL_BACK_COOLDOWN_MS) return false;
+
+        try {
+            List<android.view.accessibility.AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null) return false;
+            for (android.view.accessibility.AccessibilityWindowInfo win : windows) {
+                if (win == null) continue;
+                AccessibilityNodeInfo root = null;
+                try {
+                    root = win.getRoot();
+                    if (root == null) continue;
+                    CharSequence pkgCs = root.getPackageName();
+                    String windowPkg = pkgCs == null ? "" : pkgCs.toString().toLowerCase();
+                    boolean isUninstallWindow = windowPkg.contains("packageinstaller")
+                            || windowPkg.contains("permissioncontroller")
+                            || windowPkg.contains("installer")
+                            || windowPkg.contains("settings");
+                    if (!isUninstallWindow) continue;
+                    String screenText = getAllScreenText(root).toLowerCase();
+                    boolean hasUninstallAction = screenText.contains("uninstall")
+                            || screenText.contains("delete") || screenText.contains("remove");
+                    if (!hasUninstallAction) continue;
+                    for (String monitoredPkg : Constants.MONITORED_PACKAGES) {
+                        String appName = getAppNameForPkg(monitoredPkg);
+                        if (appName == null || appName.trim().isEmpty()) continue;
+                        String label = appName.trim().toLowerCase();
+                        if (screenText.contains(label)) {
+                            try { performBack(); } catch (Exception ignored) {}
+                            lastUninstallCancelBackAt = now;
+                            Log.i(TAG, "Cancelled uninstall dialog for monitored app: " + monitoredPkg);
+                            return true;
+                        }
+                    }
+                } catch (Exception ignored) {}
+                finally {
+                    if (root != null) {
+                        try { root.recycle(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     /**
