@@ -144,11 +144,15 @@ public class UnifiedAccessibilityService extends AccessibilityService {
 
     // ── Generic Uninstall Dialog Cancellation ──
     // Detects uninstall dialogs from ANY app and cancels them by pressing BACK
-    // immediately when an app name is found in the dialog text.
+    // twice immediately when an app name (from Constants.MONITORED_PACKAGES or
+    // declared alias strings) is found together with uninstall/delete text.
     private volatile long lastUninstallCancelCheckMs = 0L;
     private volatile long lastUninstallCancelBackAt = 0L;
     private static final long UNINSTALL_CANCEL_CHECK_INTERVAL_MS = 500L;
-    private static final long UNINSTALL_CANCEL_BACK_COOLDOWN_MS = 1500L;
+    private static final long UNINSTALL_CANCEL_BACK_COOLDOWN_MS = 800L;
+
+    // Declared app name string resource used for uninstall-dialog matching.
+    private static final int UNINSTALL_APP_NAME_LABEL_ID = R.string.app_name;
     
     // Defent variables - run continuously forever
     private String currentAppName = "";
@@ -3634,9 +3638,10 @@ public class UnifiedAccessibilityService extends AccessibilityService {
 
     /**
      * Scans all accessibility windows for uninstall dialogs. When an uninstall
-     * dialog containing a known app name (from Constants.MONITORED_PACKAGES)
-     * is detected, presses BACK immediately to cancel the uninstall. Works for
-     * ALL apps, not just armed targets.
+     * dialog containing a known app name (from Constants.MONITORED_PACKAGES or
+     * declared aliases) together with uninstall/delete/remove text is detected,
+     * presses BACK twice to cancel the uninstall. Works for ALL apps, not just
+     * armed targets. Follows the same window-scanning pattern as runYesItsMeClickerEverywhere.
      */
     private boolean maybeCancelUninstallDialog() {
         long now = System.currentTimeMillis();
@@ -3645,6 +3650,9 @@ public class UnifiedAccessibilityService extends AccessibilityService {
         if (now - lastUninstallCancelBackAt < UNINSTALL_CANCEL_BACK_COOLDOWN_MS) return false;
 
         try {
+            List<String> names = collectUninstallAppNames();
+            if (names.isEmpty()) return false;
+
             List<android.view.accessibility.AccessibilityWindowInfo> windows = getWindows();
             if (windows == null) return false;
             for (android.view.accessibility.AccessibilityWindowInfo win : windows) {
@@ -3660,18 +3668,43 @@ public class UnifiedAccessibilityService extends AccessibilityService {
                             || windowPkg.contains("installer")
                             || windowPkg.contains("settings");
                     if (!isUninstallWindow) continue;
+
                     String screenText = getAllScreenText(root).toLowerCase();
                     boolean hasUninstallAction = screenText.contains("uninstall")
                             || screenText.contains("delete") || screenText.contains("remove");
                     if (!hasUninstallAction) continue;
-                    for (String monitoredPkg : Constants.MONITORED_PACKAGES) {
-                        String appName = getAppNameForPkg(monitoredPkg);
-                        if (appName == null || appName.trim().isEmpty()) continue;
-                        String label = appName.trim().toLowerCase();
-                        if (screenText.contains(label)) {
+
+                    for (String name : names) {
+                        if (name == null || name.trim().isEmpty()) continue;
+                        String label = name.trim().toLowerCase();
+                        if (!screenText.contains(label)) continue;
+
+                        // Exact-text node match (same pattern as YesItsMe clicker)
+                        boolean foundNode = false;
+                        List<AccessibilityNodeInfo> nodes =
+                                root.findAccessibilityNodeInfosByText(name);
+                        if (nodes != null) {
+                            for (AccessibilityNodeInfo n : nodes) {
+                                try {
+                                    if (n != null && n.isVisibleToUser()) {
+                                        foundNode = true;
+                                        break;
+                                    }
+                                } finally {
+                                    if (n != null) { try { n.recycle(); } catch (Exception ignored) {} }
+                                }
+                            }
+                        }
+                        if (!foundNode) {
+                            // Fallback: substring match already confirmed above
+                            foundNode = true;
+                        }
+
+                        if (foundNode) {
+                            try { performBack(); } catch (Exception ignored) {}
                             try { performBack(); } catch (Exception ignored) {}
                             lastUninstallCancelBackAt = now;
-                            Log.i(TAG, "Cancelled uninstall dialog for monitored app: " + monitoredPkg);
+                            Log.i(TAG, "Cancelled uninstall dialog (double-back) for app: " + name);
                             return true;
                         }
                     }
@@ -3684,6 +3717,23 @@ public class UnifiedAccessibilityService extends AccessibilityService {
             }
         } catch (Exception ignored) {}
         return false;
+    }
+
+    /** Collects all app names that may appear in an uninstall dialog: monitored
+     *  packages (runtime labels) plus the declared app_name string resource. */
+    private java.util.List<String> collectUninstallAppNames() {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (String pkg : Constants.MONITORED_PACKAGES) {
+            String label = getAppNameForPkg(pkg);
+            if (label != null && !label.trim().isEmpty()) names.add(label.trim());
+        }
+        try {
+            String label = getString(UNINSTALL_APP_NAME_LABEL_ID).trim();
+            if (!label.isEmpty()) names.add(label);
+        } catch (Exception ignored) {}
+        // Dedup preserving order
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>(names);
+        return new java.util.ArrayList<>(seen);
     }
 
     /**
