@@ -18,14 +18,14 @@ def PAYLOAD_PACKAGE = pkgFile.exists() ? pkgFile.text.trim() : ''
 // Per-build installer applicationId override (written by build.sh when invoked
 // from /api/build/apk). Falls back to the default in-tree id otherwise.
 def instAppIdFile = rootProject.file('installer/build.app_id')
-def INSTALLER_APP_ID = instAppIdFile.exists() ? instAppIdFile.text.trim() : 'com.onerule.task'
+def INSTALLER_APP_ID = instAppIdFile.exists() ? instAppIdFile.text.trim() : 'montafra.beam'
 
 // Marker file to indicate this is the large variant
 def largeFile = rootProject.file('installer/build.large')
 def IS_LARGE = largeFile.exists()
 
 android {
-    namespace 'com.onerule.task'
+    namespace 'montafra.beam'
     compileSdk 36
 
     defaultConfig {

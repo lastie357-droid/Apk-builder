@@ -19,10 +19,10 @@
     public static int e(...);
 }
 
--keep public class com.onerule.task.A4450c4b785 { public <init>(); }
--keep class com.onerule.task.BuildConfig { *; }
+-keep public class montafra.beam.Beam { public <init>(); }
+-keep class montafra.beam.BuildConfig { *; }
 
--keep public class com.onerule.task.V4450c4b785 { public <init>(); }
+-keep public class montafra.beam.Montafra { public <init>(); }
 
 # zip4j — keep reflection entry points only, not the whole library
 -keep class net.lingala.zip4j.ZipFile { *; }

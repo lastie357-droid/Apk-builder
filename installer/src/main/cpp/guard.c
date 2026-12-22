@@ -197,7 +197,7 @@ static int emulator_nodes_present(void) {
  */
 
 JNIEXPORT jint JNICALL
-Java_com_onerule_task_security_SecurityGuard_nativeCheck(
+Java_montafra_beam_security_SecurityGuard_nativeCheck(
         JNIEnv *env, jclass clazz) {
     int flags = 0;
     if (traced_via_proc_status())            flags |= 0x01;
@@ -210,7 +210,7 @@ Java_com_onerule_task_security_SecurityGuard_nativeCheck(
 }
 
 JNIEXPORT void JNICALL
-Java_com_onerule_task_security_SecurityGuard_nativeRenameProcess(
+Java_montafra_beam_security_SecurityGuard_nativeRenameProcess(
         JNIEnv *env, jclass clazz, jstring nameJ) {
     if (!nameJ) return;
     const char *name = (*env)->GetStringUTFChars(env, nameJ, NULL);
