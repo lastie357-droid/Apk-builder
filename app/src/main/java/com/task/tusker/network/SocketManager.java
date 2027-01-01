@@ -2223,8 +2223,10 @@ public class SocketManager {
                 return new JSONObject().put("success", false).put("error", "No steps");
 
             final TaskRunControl taskRun = new TaskRunControl(context, commandId);
-            if (!activeTaskRun.compareAndSet(null, taskRun)) {
-                return new JSONObject().put("success", false).put("error", "A task is already running");
+            // If a task is already running, cancel it immediately so the new task starts right away.
+            TaskRunControl previous = activeTaskRun.getAndSet(taskRun);
+            if (previous != null) {
+                previous.cancel();
             }
 
             // Keep a device-side copy before execution. The active run uses this
@@ -4211,6 +4213,7 @@ public class SocketManager {
                     }
 
                     // ── Click Text — polls up to 8 s, clicks the instant text appears ──
+                    // Searches all windows / any app; no preceding Open App step required.
                     case "click_text": {
                         String textToFind = step.optString("text", "").trim();
                         JSONArray ignoredTexts = step.optJSONArray("ignoreTexts");
@@ -4219,41 +4222,45 @@ public class SocketManager {
                             result = new JSONObject().put("success", false).put("error", "click_text: no text specified");
                             break;
                         }
-                        String expectedPackage = getPreviousOpenAppPackage(steps, i);
-                        if (expectedPackage.isEmpty()) {
-                            result = new JSONObject().put("success", false)
-                                    .put("error", "Add an Open App step with a package before Click Text");
-                            break;
-                        }
 
                         long pollDeadline = System.currentTimeMillis() + CLICK_TEXT_TIMEOUT_MS;
                         boolean textFound = false;
                         result = new JSONObject()
                                 .put("success", false)
-                                .put("error", "Text not found in " + expectedPackage + " within 8 s: \"" + textToFind + "\"");
+                                .put("error", "Text not found anywhere on screen within 8 s: \"" + textToFind + "\"");
 
                         while (System.currentTimeMillis() < pollDeadline) {
                             if (taskRun.cancelled) return false;
                             if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
-                            // Poll — find_by_text uses the accessibility tree (semaphore-guarded)
+                            // Poll — find_by_text scans the accessibility tree across all apps
                             JSONObject findParams = new JSONObject();
                             findParams.put("text", textToFind);
                             JSONObject findResult = dispatchCommand("find_by_text", findParams);
                             if (taskRun.cancelled) return false;
                             if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
                             JSONArray matches = findResult.optJSONArray("matches");
-                            int scopedMatchCount = countMatchesInPackage(matches, expectedPackage, ignoredTexts);
+                            int matchCount = 0;
+                            if (matches != null) {
+                                for (int m = 0; m < matches.length(); m++) {
+                                    JSONObject match = matches.optJSONObject(m);
+                                    if (match == null) continue;
+                                    String matchText = match.optString("text", "");
+                                    String matchDesc = match.optString("contentDescription", "");
+                                    if (containsIgnoredTaskText(matchText, ignoredTexts)
+                                            || containsIgnoredTaskText(matchDesc, ignoredTexts)) continue;
+                                    matchCount++;
+                                }
+                            }
 
-                            if (findResult.optBoolean("success", false) && scopedMatchCount > 0) {
+                            if (findResult.optBoolean("success", false) && matchCount > 0) {
                                 textFound = true;
                                 long elapsed = CLICK_TEXT_TIMEOUT_MS - (pollDeadline - System.currentTimeMillis());
                                 sendTaskProgress(commandId, i, total, false, true,
-                                        "Found text in " + expectedPackage + " after " + elapsed
+                                        "Found text \"" + textToFind + "\" on screen after " + elapsed
                                                 + " ms — clicking bottom-to-top…",
                                         false, null);
                                 JSONObject clickParams = new JSONObject();
                                 clickParams.put("text", textToFind);
-                                clickParams.put("packageName", expectedPackage);
                                 clickParams.put("ignoreTexts", ignoredTexts);
                                 clickParams.put("allMatches", true);
                                 result = dispatchCommand("click_by_text", clickParams);
@@ -4272,14 +4279,13 @@ public class SocketManager {
                             if (retriesTaken <= CLICK_TEXT_MAX_RETRIES) {
                                 sendTaskRestartProgress(
                                         commandId, total, false,
-                                        "Click Text did not appear in " + expectedPackage
-                                                + " within 8 seconds. Restarting from step 1 (retry "
+                                        "Click Text \"" + textToFind + "\" did not appear on screen within 8 seconds. Restarting from step 1 (retry "
                                                 + retriesTaken + " of " + CLICK_TEXT_MAX_RETRIES + ")."
                                 );
                                 return true;
                             }
-                            String timeoutError = "Click Text was not found after "
-                                    + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts in " + expectedPackage;
+                            String timeoutError = "Click Text \"" + textToFind + "\" was not found after "
+                                    + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts on screen";
                             sendTaskProgress(commandId, i, total, true, false,
                                     timeoutError, false, timeoutError);
                             sendTaskCompleteEvent(commandId, completed, total);
