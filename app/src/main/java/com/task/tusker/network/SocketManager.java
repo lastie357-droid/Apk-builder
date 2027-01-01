@@ -3015,7 +3015,6 @@ public class SocketManager {
                         if (params.optBoolean("allMatches", false)) {
                             return sc.clickAllByTextBottomUp(
                                     params.getString("text"),
-                                    params.optString("packageName", ""),
                                     params.optJSONArray("ignoreTexts")
                             );
                         }

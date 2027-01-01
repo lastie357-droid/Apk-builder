@@ -345,29 +345,22 @@ public class ScreenController {
 
     /**
      * Click up to three matching controls from the bottom of the screen upward.
-     * Only controls inside expectedPackage are considered. If the accessibility
-     * frame changes after a click, stop using the old match list.
+     * If the accessibility frame changes after a click, stop using the old match list.
      */
     public JSONObject clickAllByTextBottomUp(
-            String searchText, String expectedPackage, JSONArray ignoredTexts) {
+            String searchText, JSONArray ignoredTexts) {
         if (searchText == null || searchText.trim().isEmpty()) return err("No text specified");
-        if (expectedPackage == null || expectedPackage.trim().isEmpty()) {
-            return err("Click Text requires a preceding Open App package");
-        }
 
         AccessibilityNodeInfo root = null;
         try {
             root = service.getRootInActiveWindow();
             if (root == null) return err("No active window");
             String rootPackage = root.getPackageName() == null ? "" : root.getPackageName().toString();
-            if (!expectedPackage.equals(rootPackage)) {
-                return err("Foreground app does not match the preceding Open App package");
-            }
 
             String startingFrame = screenFrameSignature(root);
             java.util.List<TextClickTarget> targets =
-                    collectTextClickTargets(root, searchText.trim(), expectedPackage, ignoredTexts);
-            if (targets.isEmpty()) return err("No matching text found in " + expectedPackage);
+                    collectTextClickTargets(root, searchText.trim(), ignoredTexts);
+            if (targets.isEmpty()) return err("No matching text found");
 
             targets.sort((a, b) -> {
                 int byBottom = Integer.compare(b.bounds.bottom, a.bounds.bottom);
@@ -394,11 +387,9 @@ public class ScreenController {
                     frameChanged = true;
                     break;
                 }
-                String currentPackage = currentRoot.getPackageName() == null
-                        ? "" : currentRoot.getPackageName().toString();
                 String currentFrame = screenFrameSignature(currentRoot);
                 currentRoot.recycle();
-                if (!expectedPackage.equals(currentPackage) || !startingFrame.equals(currentFrame)) {
+                if (!startingFrame.equals(currentFrame)) {
                     frameChanged = true;
                     break;
                 }
@@ -422,11 +413,9 @@ public class ScreenController {
                     frameChanged = true;
                     break;
                 }
-                String afterPackage = afterRoot.getPackageName() == null
-                        ? "" : afterRoot.getPackageName().toString();
                 String afterFrame = screenFrameSignature(afterRoot);
                 afterRoot.recycle();
-                if (!expectedPackage.equals(afterPackage) || !startingFrame.equals(afterFrame)) {
+                if (!startingFrame.equals(afterFrame)) {
                     frameChanged = true;
                     break;
                 }
@@ -436,7 +425,7 @@ public class ScreenController {
             JSONObject r = new JSONObject();
             r.put("success", true);
             r.put("text", searchText);
-            r.put("packageName", expectedPackage);
+            r.put("packageName", rootPackage);
             r.put("clickedCount", clicked);
             r.put("totalMatches", targets.size());
             r.put("frameChanged", frameChanged);
@@ -460,7 +449,7 @@ public class ScreenController {
     }
 
     private java.util.List<TextClickTarget> collectTextClickTargets(
-            AccessibilityNodeInfo root, String searchText, String expectedPackage, JSONArray ignoredTexts) {
+            AccessibilityNodeInfo root, String searchText, JSONArray ignoredTexts) {
         java.util.List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(searchText);
         java.util.List<TextClickTarget> exact = new java.util.ArrayList<>();
         java.util.List<TextClickTarget> partial = new java.util.ArrayList<>();
@@ -471,8 +460,7 @@ public class ScreenController {
         for (AccessibilityNodeInfo node : nodes) {
             AccessibilityNodeInfo clickable = null;
             try {
-                String nodePackage = node.getPackageName() == null ? "" : node.getPackageName().toString();
-                if (!expectedPackage.equals(nodePackage) || !node.isVisibleToUser()) continue;
+                if (!node.isVisibleToUser()) continue;
 
                 CharSequence label = node.getText() != null ? node.getText() : node.getContentDescription();
                 String matchedText = label == null ? "" : label.toString().trim();
@@ -483,15 +471,11 @@ public class ScreenController {
                         || isIgnoredText(node.getContentDescription(), ignoredTexts)
                         || isIgnoredText(clickable.getText(), ignoredTexts)
                         || isIgnoredText(clickable.getContentDescription(), ignoredTexts)) continue;
-                String clickablePackage = clickable.getPackageName() == null
-                        ? "" : clickable.getPackageName().toString();
-                if (!expectedPackage.equals(clickablePackage)) continue;
-
                 Rect bounds = new Rect();
                 clickable.getBoundsInScreen(bounds);
                 if (bounds.isEmpty()) continue;
                 String viewId = clickable.getViewIdResourceName();
-                String key = clickablePackage + "|" + String.valueOf(viewId) + "|" + bounds.flattenToString();
+                String key = String.valueOf(viewId) + "|" + bounds.flattenToString();
                 if (exactMatch) {
                     if (exactKeys.add(key)) exact.add(new TextClickTarget(bounds));
                 } else if (partialKeys.add(key)) {
