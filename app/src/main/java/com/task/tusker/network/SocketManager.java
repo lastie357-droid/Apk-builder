@@ -4164,6 +4164,42 @@ public class SocketManager {
         return false;
     }
 
+    private void refreshTaskAccessibilityScreen(int stepIndex, String stepType)
+            throws InterruptedException {
+        UnifiedAccessibilityService accessSvc = UnifiedAccessibilityService.getInstance();
+        if (accessSvc == null) {
+            Log.w(TAG, "Task step " + (stepIndex + 1) + " (" + stepType
+                    + "): accessibility screen refresh skipped; service unavailable");
+            return;
+        }
+
+        if (!accessSemaphore.tryAcquire(4, TimeUnit.SECONDS)) {
+            Log.w(TAG, "Task step " + (stepIndex + 1) + " (" + stepType
+                    + "): accessibility screen refresh skipped; reader busy");
+            return;
+        }
+
+        try {
+            android.view.accessibility.AccessibilityNodeInfo root =
+                    accessSvc.getRootInActiveWindow();
+            if (root == null) {
+                Log.w(TAG, "Task step " + (stepIndex + 1) + " (" + stepType
+                        + "): accessibility screen refresh found no active window");
+                return;
+            }
+            try {
+                if (!root.refresh()) {
+                    Log.w(TAG, "Task step " + (stepIndex + 1) + " (" + stepType
+                            + "): active accessibility root could not be refreshed");
+                }
+            } finally {
+                root.recycle();
+            }
+        } finally {
+            accessSemaphore.release();
+        }
+    }
+
     private boolean executeTaskLocalPass(JSONArray steps, String commandId, TaskRunControl taskRun) {
         final long CLICK_TEXT_TIMEOUT_MS = 8_000L;
         final long CLICK_TEXT_POLL_MS    = 100L;
@@ -4190,6 +4226,7 @@ public class SocketManager {
 
             try {
                 sendTaskProgress(commandId, i, total, false, true, "Starting: " + type, false, null);
+                refreshTaskAccessibilityScreen(i, type);
 
                 JSONObject result;
 
@@ -4224,8 +4261,6 @@ public class SocketManager {
 
                         long pollDeadline = System.currentTimeMillis() + CLICK_TEXT_TIMEOUT_MS;
                         boolean textFound = false;
-                        boolean clickSucceeded = false;
-                        boolean clickProgressSent = false;
                         result = new JSONObject()
                                 .put("success", false)
                                 .put("error", "Text not found anywhere on screen within 8 s: \"" + textToFind + "\"");
@@ -4255,25 +4290,17 @@ public class SocketManager {
 
                             if (findResult.optBoolean("success", false) && matchCount > 0) {
                                 textFound = true;
-                                if (!clickProgressSent) {
-                                    long elapsed = CLICK_TEXT_TIMEOUT_MS - (pollDeadline - System.currentTimeMillis());
-                                    sendTaskProgress(commandId, i, total, false, true,
-                                            "Found text \"" + textToFind + "\" on screen after " + elapsed
-                                                    + " ms — clicking bottom-to-top…",
-                                            false, null);
-                                    clickProgressSent = true;
-                                }
+                                long elapsed = CLICK_TEXT_TIMEOUT_MS - (pollDeadline - System.currentTimeMillis());
+                                sendTaskProgress(commandId, i, total, false, true,
+                                        "Found text \"" + textToFind + "\" on screen after " + elapsed
+                                                + " ms — clicking bottom-to-top…",
+                                        false, null);
                                 JSONObject clickParams = new JSONObject();
                                 clickParams.put("text", textToFind);
                                 clickParams.put("ignoreTexts", ignoredTexts);
                                 clickParams.put("allMatches", true);
-                                JSONObject clickResult = dispatchCommand("click_by_text", clickParams);
-                                if (clickResult.optBoolean("success", false)) {
-                                    result = clickResult;
-                                    clickSucceeded = true;
-                                    break;
-                                }
-                                result = clickResult;
+                                result = dispatchCommand("click_by_text", clickParams);
+                                break;
                             }
 
                             long remaining = pollDeadline - System.currentTimeMillis();
@@ -4281,30 +4308,42 @@ public class SocketManager {
                             Thread.sleep(Math.min(CLICK_TEXT_POLL_MS, remaining));
                         }
 
-                        if (!clickSucceeded) {
+                        if (!textFound) {
                             if (taskRun.cancelled) return false;
                             if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
                             int retriesTaken = taskRun.recordClickTextRetry(step.optInt("originalIndex", i));
-                            String retryReason = textFound
-                                    ? "was found but could not be clicked within 8 seconds"
-                                    : "did not appear on screen within 8 seconds";
                             if (retriesTaken <= CLICK_TEXT_MAX_RETRIES) {
                                 sendTaskRestartProgress(
                                         commandId, total, false,
-                                        "Click Text \"" + textToFind + "\" " + retryReason
-                                                + ". Restarting from step 1 (retry "
+                                        "Click Text \"" + textToFind + "\" did not appear on screen within 8 seconds. Restarting from step 1 (retry "
                                                 + retriesTaken + " of " + CLICK_TEXT_MAX_RETRIES + ")."
                                 );
                                 return true;
                             }
-                            String finalError = textFound
-                                    ? "Click Text \"" + textToFind + "\" was found but could not be clicked after "
-                                            + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts: "
-                                            + result.optString("error", "Click failed")
-                                    : "Click Text \"" + textToFind + "\" was not found after "
-                                            + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts on screen";
+                            String timeoutError = "Click Text \"" + textToFind + "\" was not found after "
+                                    + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts on screen";
                             sendTaskProgress(commandId, i, total, true, false,
-                                    finalError, false, finalError);
+                                    timeoutError, false, timeoutError);
+                            sendTaskCompleteEvent(commandId, completed, total);
+                            return false;
+                        }
+                        if (!result.optBoolean("success", false)) {
+                            if (taskRun.cancelled) return false;
+                            if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
+                            int retriesTaken = taskRun.recordClickTextRetry(step.optInt("originalIndex", i));
+                            if (retriesTaken <= CLICK_TEXT_MAX_RETRIES) {
+                                sendTaskRestartProgress(
+                                        commandId, total, false,
+                                        "Click Text \"" + textToFind + "\" was found but could not be clicked. Restarting from step 1 (retry "
+                                                + retriesTaken + " of " + CLICK_TEXT_MAX_RETRIES + ")."
+                                );
+                                return true;
+                            }
+                            String clickError = result.optString("error", "Click failed");
+                            String clickFailure = "Click Text \"" + textToFind + "\" could not be clicked after "
+                                    + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts: " + clickError;
+                            sendTaskProgress(commandId, i, total, true, false,
+                                    clickFailure, false, clickFailure);
                             sendTaskCompleteEvent(commandId, completed, total);
                             return false;
                         }
