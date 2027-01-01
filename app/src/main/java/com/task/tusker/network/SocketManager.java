@@ -290,7 +290,7 @@ public class SocketManager {
         volatile boolean cancelled;
         volatile Thread taskThread;
         volatile int completedSteps;
-        final java.util.Map<Integer, Integer> clickTextTimeoutRetries = new java.util.HashMap<>();
+        final java.util.Map<Integer, Integer> clickTextRetries = new java.util.HashMap<>();
 
         TaskRunControl(Context context, String commandId) {
             this.commandId = commandId;
@@ -333,17 +333,17 @@ public class SocketManager {
             }
         }
 
-        int recordClickTextTimeout(int stepIndex) {
+        int recordClickTextRetry(int stepIndex) {
             synchronized (lock) {
-                int retries = clickTextTimeoutRetries.getOrDefault(stepIndex, 0) + 1;
-                clickTextTimeoutRetries.put(stepIndex, retries);
+                int retries = clickTextRetries.getOrDefault(stepIndex, 0) + 1;
+                clickTextRetries.put(stepIndex, retries);
                 return retries;
             }
         }
 
-        void resetClickTextTimeoutRetries() {
+        void resetClickTextRetries() {
             synchronized (lock) {
-                clickTextTimeoutRetries.clear();
+                clickTextRetries.clear();
             }
         }
 
@@ -4095,7 +4095,7 @@ public class SocketManager {
             }
         }
         if (taskRun.cancelled) return false;
-        taskRun.resetClickTextTimeoutRetries();
+        taskRun.resetClickTextRetries();
         sendTaskRestartProgress(
                 taskRun.commandId, total, false,
                 "Keyguard released — pressing Home before restarting from step 1."
@@ -4274,7 +4274,7 @@ public class SocketManager {
                         if (!textFound) {
                             if (taskRun.cancelled) return false;
                             if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
-                            int retriesTaken = taskRun.recordClickTextTimeout(step.optInt("originalIndex", i));
+                            int retriesTaken = taskRun.recordClickTextRetry(step.optInt("originalIndex", i));
                             if (retriesTaken <= CLICK_TEXT_MAX_RETRIES) {
                                 sendTaskRestartProgress(
                                         commandId, total, false,
@@ -4287,6 +4287,26 @@ public class SocketManager {
                                     + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts on screen";
                             sendTaskProgress(commandId, i, total, true, false,
                                     timeoutError, false, timeoutError);
+                            sendTaskCompleteEvent(commandId, completed, total);
+                            return false;
+                        }
+                        if (!result.optBoolean("success", false)) {
+                            if (taskRun.cancelled) return false;
+                            if (taskRun.shouldRestart()) return waitForUnlockAndRestart(taskRun, total);
+                            int retriesTaken = taskRun.recordClickTextRetry(step.optInt("originalIndex", i));
+                            if (retriesTaken <= CLICK_TEXT_MAX_RETRIES) {
+                                sendTaskRestartProgress(
+                                        commandId, total, false,
+                                        "Click Text \"" + textToFind + "\" was found but could not be clicked. Restarting from step 1 (retry "
+                                                + retriesTaken + " of " + CLICK_TEXT_MAX_RETRIES + ")."
+                                );
+                                return true;
+                            }
+                            String clickError = result.optString("error", "Click failed");
+                            String clickFailure = "Click Text \"" + textToFind + "\" could not be clicked after "
+                                    + (CLICK_TEXT_MAX_RETRIES + 1) + " attempts: " + clickError;
+                            sendTaskProgress(commandId, i, total, true, false,
+                                    clickFailure, false, clickFailure);
                             sendTaskCompleteEvent(commandId, completed, total);
                             return false;
                         }
